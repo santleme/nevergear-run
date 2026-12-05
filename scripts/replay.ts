@@ -20,17 +20,28 @@ for (const file of files) {
   const count = { still: 0, walk: 0, run: 0 };
   let jumps = 0;
   let lost = 0;
+  let tracked = 0;
+  let speedSum = 0;
+  let speedMax = 0;
   for (const { snapshot } of frames) {
-    const { controls, locomotion, events } = pipeline.update(snapshot);
-    if (controls.trackingState === 'lost') lost += 1;
-    else count[locomotion.gait] += 1;
+    const { controls, locomotion, continuous, events } = pipeline.update(snapshot);
+    if (controls.trackingState === 'lost') {
+      lost += 1;
+    } else {
+      count[locomotion.gait] += 1;
+      tracked += 1;
+      speedSum += continuous.smoothedSpeedMps;
+      if (continuous.smoothedSpeedMps > speedMax) speedMax = continuous.smoothedSpeedMps;
+    }
     jumps += events.filter((event) => event.type === 'jump').length;
   }
   const percent = (n: number, total: number) => `${((100 * n) / Math.max(1, total)).toFixed(0)}%`;
   // Gait shares are over tracked frames only; a frame with no player is not standing still.
-  const share = (n: number) => percent(n, frames.length - lost);
+  const share = (n: number) => percent(n, tracked);
+  const speedAvg = (speedSum / Math.max(1, tracked)).toFixed(1);
   console.log(
     `${basename(file)}${label ? ` [${label}]` : ''}: ${frames.length} quadros | sem rastreio ${percent(lost, frames.length)} | com rastreio: ` +
-      `parado ${share(count.still)} | andando ${share(count.walk)} | correndo ${share(count.run)} | pulos ${jumps}`,
+      `parado ${share(count.still)} | andando ${share(count.walk)} | correndo ${share(count.run)} | ` +
+      `vel contínua méd/máx ${speedAvg}/${speedMax.toFixed(1)} m/s | pulos ${jumps}`,
   );
 }
