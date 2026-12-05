@@ -113,6 +113,10 @@ const SPRINT_COARSE_STEP_HZ = 0.1;
 const SPRINT_COARSE_MIN_R2 = 0.55;
 const SPRINT_SEARCH_STEP_HZ = 0.02;
 const MIN_SPRINT_FIT_R2 = 0.9;
+/** Fundamental share of fitted wave energy: a pure 2f oscillation must not lock as f/2. */
+const SPRINT_MIN_FUNDAMENTAL_SHARE = 0.5;
+/** Out-of-sample R2 each half of the history must reach from coefficients fitted on the other half. */
+const SPRINT_MIN_CROSS_HALF_R2 = 0.88;
 const MIN_SPRINT_SAMPLES = 10;
 const MIN_SPRINT_SPAN_MS = 1200;
 /** In-phase head or hip fraction matching BounceDetector: arm-only recordings stay under 0.45, running starts at 0.71. */
@@ -475,9 +479,103 @@ function fitStepWithoutStride(
   };
 }
 
+function isSparseCamera(entries: readonly TimedValue[]): boolean {
+  if (entries.length < 2) return false;
+  const intervals = entries.slice(1).map((entry, i) => entry.t - entries[i]!.t);
+  return median(intervals) > SPARSE_INTERVAL_MS;
+}
+
+/** Least-squares `[1, cos ωt, sin ωt, cos 2ωt, sin 2ωt]` coefficients on `[start, end)` at observed timestamps. */
+function fitTwoHarmonics(
+  entries: readonly TimedValue[],
+  start: number,
+  end: number,
+  omega: number,
+  originMs: number,
+): Float64Array | undefined {
+  const n = end - start;
+  if (n < 7) return undefined;
+  const aug = Array.from({ length: 5 }, () => new Float64Array(6));
+  const basis = new Float64Array(5);
+  for (let i = start; i < end; i += 1) {
+    const entry = entries[i]!;
+    const phase = omega * (entry.t - originMs);
+    basis[0] = 1;
+    basis[1] = Math.cos(phase);
+    basis[2] = Math.sin(phase);
+    basis[3] = Math.cos(2 * phase);
+    basis[4] = Math.sin(2 * phase);
+    const value = entry.value;
+    for (let r = 0; r < 5; r += 1) {
+      const row = aug[r]!;
+      const br = basis[r]!;
+      for (let c = r; c < 5; c += 1) row[c]! += br * basis[c]!;
+      row[5]! += br * value;
+    }
+  }
+  for (let r = 1; r < 5; r += 1) {
+    for (let c = 0; c < r; c += 1) aug[r]![c] = aug[c]![r]!;
+  }
+
+  const minPivot = n * MIN_STRIDE_PIVOT_RATIO;
+  for (let col = 0; col < 5; col += 1) {
+    let pivot = col;
+    for (let row = col + 1; row < 5; row += 1) {
+      if (Math.abs(aug[row]![col]!) > Math.abs(aug[pivot]![col]!)) pivot = row;
+    }
+    const pivotVal = aug[pivot]![col]!;
+    if (Math.abs(pivotVal) < minPivot) return undefined;
+    if (pivot !== col) {
+      const swap = aug[col]!;
+      aug[col] = aug[pivot]!;
+      aug[pivot] = swap;
+    }
+    const pivotRow = aug[col]!;
+    for (let row = 0; row < 5; row += 1) {
+      if (row === col) continue;
+      const target = aug[row]!;
+      const factor = target[col]! / pivotVal;
+      for (let k = col; k < 6; k += 1) target[k]! -= factor * pivotRow[k]!;
+    }
+  }
+  const beta = new Float64Array(5);
+  for (let r = 0; r < 5; r += 1) beta[r] = aug[r]![5]! / aug[r]![r]!;
+  return beta;
+}
+
+function twoHarmonicError(
+  entries: readonly TimedValue[],
+  start: number,
+  end: number,
+  omega: number,
+  originMs: number,
+  beta: Float64Array,
+): { ssRes: number; ssTot: number } {
+  let mean = 0;
+  for (let i = start; i < end; i += 1) mean += entries[i]!.value;
+  mean /= end - start;
+  let ssRes = 0;
+  let ssTot = 0;
+  for (let i = start; i < end; i += 1) {
+    const entry = entries[i]!;
+    const phase = omega * (entry.t - originMs);
+    const predicted =
+      beta[0]! +
+      beta[1]! * Math.cos(phase) +
+      beta[2]! * Math.sin(phase) +
+      beta[3]! * Math.cos(2 * phase) +
+      beta[4]! * Math.sin(2 * phase);
+    ssRes += (entry.value - predicted) ** 2;
+    ssTot += (entry.value - mean) ** 2;
+  }
+  return { ssRes, ssTot };
+}
+
 /**
- * A sprint on a slow camera, fitted to the observed timestamps: a single sinusoid has to explain
- * the whole history, so every cycle in it repeats. Silent on faster cameras.
+ * A sprint on a slow camera, fitted to the observed timestamps: a periodic waveform — a sinusoid,
+ * plus its second harmonic when the frame rate resolves it — has to explain the whole history, so
+ * every cycle in it repeats. Both models compete on adjusted R2 so neither extra parameters nor a
+ * model switch mid-scan can shift the winning cadence. Silent on faster cameras.
  */
 function sparseSprint(entries: readonly TimedValue[]): { frequencyHz: number; r2: number } | undefined {
   if (entries.length < MIN_SPRINT_SAMPLES) return undefined;
@@ -492,24 +590,84 @@ function sparseSprint(entries: readonly TimedValue[]): { frequencyHz: number; r2
   const typicalMs = median(intervals);
   if (spanMs < MIN_SPRINT_SPAN_MS || typicalMs <= SPARSE_INTERVAL_MS) return undefined;
   if (maxInterval > MAX_CAMERA_HITCH_MS) return undefined;
-  const maxHz = Math.min(1000 / MIN_PERIOD_MS, (MAX_CYCLES_PER_FRAME * 1000) / typicalMs);
+  const aliasMaxHz = (MAX_CYCLES_PER_FRAME * 1000) / typicalMs;
+  const maxHz = Math.min(1000 / MIN_PERIOD_MS, aliasMaxHz);
   if (maxHz < MIN_SPRINT_HZ) return undefined;
+
+  const n = entries.length;
+  const originMs = (entries[0]!.t + entries[n - 1]!.t) / 2;
+  let split = 0;
+  while (split < n - 1 && entries[split]!.t <= originMs) split += 1;
+  const singleDofScale = n > 3 ? (n - 1) / (n - 3) : 1;
+  const twoDofScale = n > 5 ? (n - 1) / (n - 5) : 1;
+
+  const twoHarmonicProbe = (hz: number) => {
+    if (n < 15) return undefined;
+    const omega = (2 * Math.PI * hz) / 1000;
+    const beta = fitTwoHarmonics(entries, 0, n, omega, originMs);
+    if (!beta) return undefined;
+    const { ssRes, ssTot } = twoHarmonicError(entries, 0, n, omega, originMs, beta);
+    if (ssTot <= 1e-12) return undefined;
+    const fundamental = beta[1]! ** 2 + beta[2]! ** 2;
+    const wave = fundamental + beta[3]! ** 2 + beta[4]! ** 2;
+    const r2 = 1 - ssRes / ssTot;
+    return {
+      omega,
+      r2,
+      adjustedR2: 1 - (1 - r2) * twoDofScale,
+      fundamentalLeads: wave > 1e-18 && fundamental / wave >= SPRINT_MIN_FUNDAMENTAL_SHARE,
+    };
+  };
+
+  /** Each half must predict the other out of sample before a 2nd harmonic counts as repetition. */
+  const repeatsAcrossHalves = (omega: number): boolean => {
+    const first = fitTwoHarmonics(entries, 0, split, omega, originMs);
+    const second = fitTwoHarmonics(entries, split, n, omega, originMs);
+    if (!first || !second) return false;
+    const forward = twoHarmonicError(entries, split, n, omega, originMs, first);
+    const backward = twoHarmonicError(entries, 0, split, omega, originMs, second);
+    const crossR2 = Math.min(
+      forward.ssTot > 1e-12 ? 1 - forward.ssRes / forward.ssTot : 0,
+      backward.ssTot > 1e-12 ? 1 - backward.ssRes / backward.ssTot : 0,
+    );
+    return crossR2 >= SPRINT_MIN_CROSS_HALF_R2;
+  };
 
   let best: { frequencyHz: number; r2: number } | undefined;
   const refine = (lowHz: number, highHz: number) => {
     const startHz = Math.max(MIN_SPRINT_HZ, lowHz);
     const endHz = Math.min(maxHz, highHz);
     for (let hz = startHz; hz <= endHz + 1e-9; hz += SPRINT_SEARCH_STEP_HZ) {
-      const r2 = harmonicFit(entries, 0, hz)?.r2 ?? 0;
-      if (r2 >= MIN_SPRINT_FIT_R2 && r2 > (best?.r2 ?? 0)) best = { frequencyHz: hz, r2 };
+      const singleR2 = harmonicFit(entries, 0, hz)?.r2 ?? 0;
+      const singleAdjustedR2 = 1 - (1 - singleR2) * singleDofScale;
+      let score = singleAdjustedR2 >= MIN_SPRINT_FIT_R2 ? singleAdjustedR2 : 0;
+      if (2 * hz <= aliasMaxHz) {
+        const two = twoHarmonicProbe(hz);
+        // Pay for cross-half validation only when the richer model can actually win here.
+        if (
+          two &&
+          two.fundamentalLeads &&
+          two.adjustedR2 >= MIN_SPRINT_FIT_R2 &&
+          two.adjustedR2 > Math.max(score, best?.r2 ?? 0) &&
+          repeatsAcrossHalves(two.omega)
+        ) {
+          score = two.adjustedR2;
+        }
+      }
+      if (score >= MIN_SPRINT_FIT_R2 && score > (best?.r2 ?? 0)) best = { frequencyHz: hz, r2: score };
     }
   };
 
   // Coarse scan finds candidate main lobes (width ~1/spanMs > 0.65 Hz) before fine refinement.
+  // On irregular timestamps harmonics are non-orthogonal, so screen with the richest resolvable
+  // model: the two-harmonic basis nests the single sinusoid and never projects below it.
   let refinedUntil = MIN_SPRINT_HZ - SPRINT_SEARCH_STEP_HZ;
   for (let hz = MIN_SPRINT_HZ; hz <= maxHz + 1e-9; hz += SPRINT_COARSE_STEP_HZ) {
     const probe = Math.min(hz, maxHz);
-    const r2 = harmonicFit(entries, 0, probe)?.r2 ?? 0;
+    const r2 =
+      2 * probe <= aliasMaxHz
+        ? (twoHarmonicProbe(probe)?.r2 ?? 0)
+        : (harmonicFit(entries, 0, probe)?.r2 ?? 0);
     if (r2 >= SPRINT_COARSE_MIN_R2) {
       const low = Math.max(refinedUntil + SPRINT_SEARCH_STEP_HZ, probe - SPRINT_COARSE_STEP_HZ);
       const high = Math.min(maxHz, probe + SPRINT_COARSE_STEP_HZ);
@@ -797,7 +955,12 @@ export class ContinuousSpeedEstimator {
     trim(this.armHistory, nowMs, HISTORY_MS);
 
     const memoryForGap = this.frequencyMemory && nowMs <= this.frequencyMemory.notAfterMs ? this.frequencyMemory : undefined;
-    const periodicity = analyzePeriodicity(this.verticalHistory, MIN_PERIOD_MS, MAX_PERIOD_MS, {
+    // On sparse cameras (> 60 ms/frame), linear interpolation in analyzePeriodicity fabricates
+    // sprint-band periodicity on noise; sparseSprint owns >= MIN_SPRINT_HZ there.
+    const minPeriodMs = isSparseCamera(this.verticalHistory)
+      ? Math.ceil(1000 / MIN_SPRINT_HZ)
+      : MIN_PERIOD_MS;
+    const periodicity = analyzePeriodicity(this.verticalHistory, minPeriodMs, MAX_PERIOD_MS, {
       windowMs: HISTORY_MS,
       minSpanMs: 1200,
       maxGapMs: memoryForGap ? 700 : MAX_CAMERA_HITCH_MS,
