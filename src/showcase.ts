@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { bindPageLifecycle } from './game/pageLifecycle.ts';
 
 type Mode = 'characters' | 'environment';
 
@@ -511,7 +512,13 @@ resetButton?.addEventListener('click', () => {
 const requestedMode = new URLSearchParams(location.search).get('mode');
 loadMode(requestedMode === 'environment' ? 'environment' : 'characters');
 
+let pagePaused = false;
+
 function animate(): void {
+  if (pagePaused) {
+    frameId = 0;
+    return;
+  }
   frameId = requestAnimationFrame(animate);
   const now = performance.now();
   const delta = Math.min(Math.max((now - previousFrameTime) / 1000, 0), 0.05);
@@ -520,15 +527,29 @@ function animate(): void {
   controls.update();
   renderer.render(scene, camera);
 }
-window.addEventListener('pagehide', () => {
-  loadGeneration += 1;
-  cancelAnimationFrame(frameId);
-  resizeObserver.disconnect();
-  window.removeEventListener('resize', resize);
-  clearSamples();
-  disposeObject(ground);
-  controls.dispose();
-  renderer.dispose();
+bindPageLifecycle(window, {
+  pause() {
+    pagePaused = true;
+    if (frameId) {
+      cancelAnimationFrame(frameId);
+      frameId = 0;
+    }
+  },
+  resume() {
+    pagePaused = false;
+    previousFrameTime = performance.now();
+    resize();
+    if (!frameId) animate();
+  },
+  dispose() {
+    loadGeneration += 1;
+    resizeObserver.disconnect();
+    window.removeEventListener('resize', resize);
+    clearSamples();
+    disposeObject(ground);
+    controls.dispose();
+    renderer.dispose();
+  },
 });
 let previousFrameTime = performance.now();
 animate();

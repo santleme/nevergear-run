@@ -8,6 +8,7 @@ import { createPoseLandmarker } from './vision/createLandmarker.ts';
 import { CHARACTERS, DEFAULT_APPEARANCE, type Appearance } from './game/characters.ts';
 import { TrailScene, type RaceHud, type RunnerTelemetry } from './game/trailScene.ts';
 import { ArmsUp } from './game/gestures.ts';
+import { bindPageLifecycle } from './game/pageLifecycle.ts';
 import { DEFAULT_WEIGHT_KG, SessionStats } from './game/session.ts';
 import { NetClient } from './net/client.ts';
 import { packAppearance, SEND_HZ } from './net/protocol.ts';
@@ -65,10 +66,14 @@ const CAMERA_READY_STATUS = 'Câmera ligada · a imagem fica neste dispositivo';
 const MAX_CONSECUTIVE_FRAME_ERRORS = 3;
 
 let stage: TrailScene | undefined;
+let pageDisposed = false;
+let pagePaused = false;
+let frameId = 0;
 let landmarker: PoseLandmarker | undefined;
 let stream: MediaStream | undefined;
 let feed: ReturnType<typeof watchCamera> | undefined;
 let cameraOn = false;
+let cameraPending = false;
 let cameraStartToken = 0;
 let consecutiveFrameErrors = 0;
 let manualRun = false;
@@ -193,6 +198,7 @@ async function startCamera(): Promise<void> {
     return;
   }
   const token = ++cameraStartToken;
+  cameraPending = true;
   cameraButton.disabled = true;
   setCameraStatus('Pedindo acesso à câmera…');
   let nextStream: MediaStream | undefined;
@@ -262,12 +268,16 @@ async function startCamera(): Promise<void> {
     setCameraStatus(`Não foi possível ligar a câmera: ${error instanceof Error ? error.message : error}`);
     setStateLabel();
   } finally {
-    if (token === cameraStartToken) cameraButton.disabled = false;
+    if (token === cameraStartToken) {
+      cameraPending = false;
+      cameraButton.disabled = false;
+    }
   }
 }
 
 function stopCamera(): void {
   cameraStartToken += 1;
+  cameraPending = false;
   cameraOn = false;
   armsUp = false;
   consecutiveFrameErrors = 0;
@@ -349,11 +359,37 @@ window.addEventListener('blur', () => {
   manualRun = false;
   setStateLabel();
 });
-window.addEventListener('pagehide', () => {
-  stopCamera();
-  leaveRoom();
-  stage?.dispose();
-  stage = undefined;
+function startLoop(): void {
+  if (frameId || !stage || pagePaused || pageDisposed) return;
+  previousFrame = performance.now();
+  frameId = requestAnimationFrame(animate);
+}
+
+bindPageLifecycle(window, {
+  pause() {
+    pagePaused = true;
+    manualRun = false;
+    if (cameraOn || cameraPending || stream || feed || landmarker) stopCamera();
+    const wasInRoom = net !== undefined;
+    leaveRoom();
+    if (wasInRoom) netStatus.textContent = 'Fora da sala';
+    if (frameId) {
+      cancelAnimationFrame(frameId);
+      frameId = 0;
+    }
+    setStateLabel();
+  },
+  resume() {
+    pagePaused = false;
+    if (!stage) return;
+    stage.resize();
+    startLoop();
+  },
+  dispose() {
+    pageDisposed = true;
+    stage?.dispose();
+    stage = undefined;
+  },
 });
 
 const decimal = (value: number, digits = 0) =>
@@ -516,10 +552,13 @@ micButton.addEventListener('click', async () => {
 });
 
 function animate(now: number): void {
-  requestAnimationFrame(animate);
+  if (pagePaused || pageDisposed || !stage) {
+    frameId = 0;
+    return;
+  }
+  frameId = requestAnimationFrame(animate);
   const dt = Math.min(Math.max((now - previousFrame) / 1000, 0), 0.08);
   previousFrame = now;
-  if (!stage) return;
   dropStaleReading(performance.now());
   const frame = manualRun
     ? {
@@ -589,10 +628,15 @@ async function startGame(): Promise<void> {
   appearanceForm.disabled = true;
   assetStatus.textContent = 'Carregando personagens e cenário…';
   try {
-    stage = new TrailScene(canvas, (loaded, total) => {
+    const nextStage = new TrailScene(canvas, (loaded, total) => {
       assetStatus.textContent = `Carregando assets ${loaded}/${total}…`;
     });
-    await stage.load(readAppearance());
+    stage = nextStage;
+    await nextStage.load(readAppearance());
+    if (pageDisposed || stage !== nextStage) {
+      nextStage.dispose();
+      return;
+    }
     appearanceForm.disabled = false;
     cameraButton.disabled = false;
     assetStatus.textContent = `${CHARACTERS.length} personagens Kenney Mini`;
@@ -603,8 +647,8 @@ async function startGame(): Promise<void> {
       jump(parseStartDistance());
       setCameraStatus('Inspeção do mapa · teclas 1–6 trocam de zona, [ e ] andam 20 m, Espaço corre');
     }
-    requestAnimationFrame(animate);
-    if (query.has('validate')) void validateRuntime(stage);
+    startLoop();
+    if (query.has('validate')) void validateRuntime(nextStage);
   } catch (error) {
     assetStatus.textContent = `Falha ao carregar os assets: ${error instanceof Error ? error.message : error}`;
     setCameraStatus('Confira os arquivos em public/assets/kenney e recarregue a página.');

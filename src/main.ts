@@ -117,7 +117,19 @@ function stopSession(): void {
 addEventListener('beforeunload', (event) => {
   if (recording || activeParts > 0) event.preventDefault();
 });
-addEventListener('pagehide', stopSession);
+addEventListener('pagehide', (event) => {
+  const wasActive = session !== undefined || start.disabled;
+  stopSession();
+  if (event.persisted && wasActive) {
+    const state = element('state');
+    state.textContent = '—';
+    state.dataset.gait = '';
+    element('numbers').textContent = '';
+    element('advice').textContent = '';
+    start.textContent = 'Ligar câmera';
+    start.disabled = false;
+  }
+});
 
 function draw(snapshot: PoseSnapshot): number {
   const startedAt = performance.now();
