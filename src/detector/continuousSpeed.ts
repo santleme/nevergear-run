@@ -328,6 +328,12 @@ function harmonicRms(
   return harmonicFit(window, frequencyHz)?.rms;
 }
 
+function isSparseCamera(entries: readonly TimedValue[]): boolean {
+  if (entries.length < 2) return false;
+  const intervals = entries.slice(1).map((entry, i) => entry.t - entries[i]!.t);
+  return median(intervals) > SPARSE_INTERVAL_MS;
+}
+
 /**
  * A sprint on a slow camera, fitted to the observed timestamps: a single sinusoid has to explain
  * the whole history, so every cycle in it repeats. Silent on faster cameras.
@@ -547,7 +553,12 @@ export class ContinuousSpeedEstimator {
     trim(this.armHistory, nowMs, HISTORY_MS);
 
     const memoryForGap = this.frequencyMemory && nowMs <= this.frequencyMemory.notAfterMs ? this.frequencyMemory : undefined;
-    const periodicity = analyzePeriodicity(this.verticalHistory, MIN_PERIOD_MS, MAX_PERIOD_MS, {
+    // On sparse cameras (> 60 ms/frame), linear interpolation in analyzePeriodicity fabricates
+    // sprint-band periodicity on noise; sparseSprint owns >= MIN_SPRINT_HZ there.
+    const minPeriodMs = isSparseCamera(this.verticalHistory)
+      ? Math.ceil(1000 / MIN_SPRINT_HZ)
+      : MIN_PERIOD_MS;
+    const periodicity = analyzePeriodicity(this.verticalHistory, minPeriodMs, MAX_PERIOD_MS, {
       windowMs: HISTORY_MS,
       minSpanMs: 1200,
       maxGapMs: memoryForGap ? 700 : MAX_CAMERA_HITCH_MS,

@@ -24,4 +24,15 @@ describe('game.html', () => {
     const missing = [...requiredIds].filter((id) => !uniqueHtmlIds.has(id));
     expect(missing).toEqual([]);
   });
+
+  it('includes the start screen overlay hidden on initial load and start button', () => {
+    const html = read('game.html');
+    expect(html).toContain('<div id="start-screen" hidden>');
+    expect(html).toContain('id="start-button"');
+  });
+
+  it('includes the finish button', () => {
+    const html = read('game.html');
+    expect(html).toContain('id="finish-button"');
+  });
 });
