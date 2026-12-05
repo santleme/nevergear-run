@@ -286,6 +286,33 @@ describe('ContinuousSpeedEstimator', () => {
     expect(reading.cadenceSpm).toBeLessThan(180);
   });
 
+  it('does not fabricate sprint periodicity from phase-wandering wobble at 15 fps', () => {
+    const estimator = new ContinuousSpeedEstimator();
+    let maxSpeed = 0;
+    for (let start = 0; start <= 6000; start += 250) {
+      estimator.reset();
+      for (let ms = start; ms <= start + 5000; ms += 67) {
+        const t = ms / 1000;
+        const phase = 2 * Math.PI * (3.1 * t + 0.25 * Math.sin(2 * Math.PI * 0.6 * t));
+        const wobble = 0.012 * (0.6 * Math.sin(phase) + 0.4 * Math.sin(2 * Math.PI * 3.7 * t + 0.7));
+        const reading = estimator.update(torsoSample(ms, wobble, 0), ms);
+        if (ms >= start + 1500) maxSpeed = Math.max(maxSpeed, reading.speedMps);
+      }
+    }
+    expect(maxSpeed).toBe(0);
+  });
+
+  it('does not halve an above-band 6.2 Hz oscillation at 15 fps into a 3.1 Hz sprint', () => {
+    const estimator = new ContinuousSpeedEstimator();
+    let reading = estimator.update(undefined, 0);
+    for (let ms = 0; ms <= 6000; ms += 67) {
+      const t = ms / 1000;
+      reading = estimator.update(torsoSample(ms, 0.015 * Math.sin(2 * Math.PI * 6.2 * t), 0), ms);
+    }
+    expect(reading.cadenceSpm).toBe(0);
+    expect(reading.speedMps).toBe(0);
+  });
+
   it.each([3, 3.2, 3.6])('still measures a steady %f Hz sprint at 10 fps in any phase', (hz) => {
     for (let phase = 0; phase < 8; phase += 1) {
       const estimator = new ContinuousSpeedEstimator();

@@ -153,6 +153,24 @@ describe('continuous speed in the run pipeline', () => {
     }
   });
 
+  it('measures a non-sinusoidal 3.2 Hz sprint at 15 fps end-to-end', () => {
+    for (let phase = 0; phase < 4; phase += 1) {
+      const pipeline = new RunPipeline();
+      let minSpeed = Infinity;
+      for (let t = 0; t <= 9000; t += 67) {
+        const angle = 2 * Math.PI * 3.2 * (t / 1000) + (phase * Math.PI) / 4;
+        // Asymmetric contact/flight bounce: single-sinusoid R2 tops out at ~0.874 (< 0.90).
+        const bounce = 0.006 * (Math.sin(angle) + 0.38 * Math.sin(2 * angle));
+        const { continuous } = pipeline.update(poseWithHipBounce(t, bounce));
+        if (t >= 3000) {
+          minSpeed = Math.min(minSpeed, continuous.smoothedSpeedMps);
+          expect(Math.abs(continuous.cadenceSpm - 192)).toBeLessThan(6);
+        }
+      }
+      expect(minSpeed).toBeGreaterThan(3);
+    }
+  });
+
   it('does not read aperiodic wobble at 10 fps as sprinting', () => {
     for (let seed = 1; seed <= 20; seed += 1) {
       const pipeline = new RunPipeline();
