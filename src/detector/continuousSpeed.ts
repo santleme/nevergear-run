@@ -668,21 +668,27 @@ export class ContinuousSpeedEstimator {
             options.corroborated.confidence01 > 0));
       if (this.jumpHold) {
         this.jumpHold.landedAtMs ??= nowMs;
-        const prevVertical =
-          this.verticalHistory.length >= 2 ? this.verticalHistory[this.verticalHistory.length - 2] : undefined;
-        const hasSettlePair = prevVertical !== undefined && prevVertical.t >= this.jumpHold.landedAtMs;
-        const settleWindowMs = hasSettlePair
-          ? Math.max(POST_LANDING_SETTLE_MS, nowMs - prevVertical.t)
-          : POST_LANDING_SETTLE_MS;
+        const nominalQuiet = rms(this.verticalHistory, nowMs, POST_LANDING_SETTLE_MS, true) < DISPLACEMENT_GATE_START;
+        const memoryCycleMs =
+          this.frequencyMemory && this.frequencyMemory.frequencyHz > 0
+            ? 2000 / this.frequencyMemory.frequencyHz
+            : KNEE_MAX_CYCLE_MS;
+        const activeKneeResume =
+          measured.kneeCorroborated ||
+          measured.kneeBridged ||
+          (this.kneeJumpBridge !== undefined && this.canBridgeKneeGap(nowMs, memoryCycleMs));
         const postLandingQuiet =
           !options.corroborated &&
           nowMs - this.jumpHold.landedAtMs >= POST_LANDING_SETTLE_MS &&
-          hasSettlePair &&
-          rms(this.verticalHistory, nowMs, settleWindowMs, true, this.jumpHold.landedAtMs - 1) <
-            DISPLACEMENT_GATE_START;
-        if (freshCadenceOffered || options.bridgeWithdrawn || postLandingQuiet || nowMs > this.jumpHold.untilMs)
+          nominalQuiet &&
+          !activeKneeResume;
+        if (freshCadenceOffered || options.bridgeWithdrawn || postLandingQuiet || nowMs > this.jumpHold.untilMs) {
           this.jumpHold = undefined;
-        else if (
+          if (postLandingQuiet && this.kneeJumpBridge) {
+            this.kneeJumpBridge = undefined;
+            this.frequencyMemory = undefined;
+          }
+        } else if (
           options.groundedStrideAtMs !== undefined &&
           options.groundedStrideAtMs > this.jumpHold.lastStrideAtMs
         ) {

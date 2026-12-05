@@ -384,6 +384,43 @@ describe('ContinuousSpeedEstimator torso corroboration', () => {
     expect(maxSettled).toBeLessThan(0.1);
   });
 
+  it('drops speed at 10 fps on a single post-jump crouch and straighten without steps, while keeping speed on resume', () => {
+    const hz = 126 / 60;
+    const settle = new RunPipeline();
+    const postLandingRaw: number[] = [];
+    for (let ms = 0; ms <= 7500; ms += 100) {
+      const preJump = ms <= 5000;
+      const airborne = ms > 5000 && ms < 5500;
+      const crouch = ms >= 5700 && ms <= 6100 ? 0.06 * Math.sin((Math.PI * (ms - 5700)) / 400) : 0;
+      const frame = lowBounceKneePose(ms, hz, {
+        riseSw: airborne ? hopSw(ms, 5000) : -crouch,
+        bounceOn: preJump,
+        kneeOn: preJump,
+      });
+      const { continuous } = settle.update(frame);
+      if (ms >= 5900 && ms <= 6600) postLandingRaw.push(continuous.speedMps);
+    }
+    expect(Math.max(...postLandingRaw)).toBe(0);
+
+    const resume = new RunPipeline();
+    const jumps: number[] = [];
+    let minRaw = Infinity;
+    for (let ms = 0; ms <= 9000; ms += 100) {
+      const airborne = ms > 5000 && ms < 5500;
+      const result = resume.update(
+        lowBounceKneePose(ms, hz, {
+          riseSw: airborne ? hopSw(ms, 5000) : 0,
+          bounceOn: !airborne,
+          kneeOn: !airborne,
+        }),
+      );
+      if (result.events.some((event) => event.type === 'jump')) jumps.push(ms);
+      if (jumps.length > 0) minRaw = Math.min(minRaw, result.continuous.speedMps);
+    }
+    expect(jumps).toHaveLength(1);
+    expect(minRaw).toBeGreaterThan(1.9);
+  });
+
   it('brakes quickly after a jump in a knee-corroborated run when the player stops on landing', () => {
     const pipeline = new RunPipeline();
     const jumps: number[] = [];
