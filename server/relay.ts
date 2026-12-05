@@ -7,7 +7,7 @@ import type { VoiceSignal } from '../src/voice/types.ts';
 
 /** Signalling messages carry session descriptions; nothing legitimate is bigger. */
 const MAX_BYTES = 16 * 1024;
-const MAX_PER_SECOND = 120;
+export const MAX_PER_SECOND = 120;
 /** Unsent bytes a participant may pile up before being dropped: someone who stopped reading. */
 export const MAX_BACKLOG = 256 * 1024;
 
@@ -22,6 +22,7 @@ export function deliver(
 
 interface UpgradeSource {
   on(event: 'upgrade', listener: (request: IncomingMessage, socket: Duplex, head: Buffer) => void): unknown;
+  once?(event: 'close', listener: () => void): unknown;
 }
 
 const isText = (value: unknown, max: number): value is string => typeof value === 'string' && value.length <= max;
@@ -64,8 +65,21 @@ const LOCAL_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]']);
 export function sameOrigin(request: Pick<IncomingMessage, 'headers'>): boolean {
   const { origin, host } = request.headers;
   try {
-    if (!host || !LOCAL_HOSTS.has(new URL(`http://${host}`).hostname)) return false;
-    return !origin || new URL(origin).host === host;
+    if (!host) return false;
+    const parsedOrigin = origin ? new URL(origin) : undefined;
+    const scheme = parsedOrigin?.protocol === 'https:' ? 'https' : 'http';
+    const parsedHost = new URL(`${scheme}://${host}`);
+    if (
+      parsedHost.pathname !== '/' ||
+      parsedHost.search ||
+      parsedHost.hash ||
+      parsedHost.username ||
+      parsedHost.password ||
+      !LOCAL_HOSTS.has(parsedHost.hostname)
+    ) {
+      return false;
+    }
+    return !parsedOrigin || parsedOrigin.host === parsedHost.host;
   } catch {
     return false;
   }
@@ -80,6 +94,11 @@ export function attachRelay(server: UpgradeSource, soleUpgrader = false): void {
   /** The one source of finish order for the room: the order in which finishes reach the relay. */
   const finishes = new Map<number, number>();
   let nextOrder = 1;
+  const clearFinish = (id: number) => {
+    if (finishes.delete(id) && finishes.size === 0) nextOrder = 1;
+  };
+
+  server.once?.('close', () => sockets.close());
 
   server.on('upgrade', (request, socket, head) => {
     // Node leaves an upgraded socket without an error listener: a reset would take the server down.
@@ -108,7 +127,7 @@ export function attachRelay(server: UpgradeSource, soleUpgrader = false): void {
         const state = parseState(message);
         if (state) {
           // A runner no longer saying it finished has started a new race.
-          if (!state[5]) finishes.delete(id);
+          if (!state[5]) clearFinish(id);
           else if (!finishes.has(id)) {
             const order = nextOrder++;
             finishes.set(id, order);
@@ -118,14 +137,14 @@ export function attachRelay(server: UpgradeSource, soleUpgrader = false): void {
           return;
         }
         const { to, signal } = (message ?? {}) as { to?: unknown; signal?: unknown };
-        const target = typeof to === 'number' ? peers.get(to) : undefined;
+        const target = typeof to === 'number' && to !== id ? peers.get(to) : undefined;
         const clean = cleanSignal(signal);
         if (target && clean) deliver(target, { t: 'signal', from: id, signal: clean });
       });
       client.on('error', () => client.terminate());
       client.on('close', () => {
         peers.delete(id);
-        finishes.delete(id);
+        clearFinish(id);
         peers.forEach((other) => deliver(other, { t: 'leave', id }));
       });
     });

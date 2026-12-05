@@ -27,3 +27,5 @@ scope.registerProcessor = (name, Base) =>
       }
     },
   );
+
+export {};

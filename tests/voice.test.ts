@@ -175,11 +175,11 @@ class FakeConnection {
   private remote = false;
   constructor() { FakeConnection.all.push(this); }
   senders: { replaced: unknown[]; replaceTrack(track: unknown): Promise<void> }[] = [];
-  transceivers: { direction: string; sender: FakeConnection['senders'][number] }[] = [];
-  addTransceiver(_kind: string, { direction }: { direction: string }) {
+  transceivers: { direction: string; sender: FakeConnection['senders'][number]; receiver: { track: { kind: string } } }[] = [];
+  addTransceiver(kind: string, { direction }: { direction: string }) {
     const sender = { replaced: [] as unknown[], async replaceTrack(next: unknown) { this.replaced.push(next); } };
     this.senders.push(sender);
-    const transceiver = { direction, sender };
+    const transceiver = { direction, sender, receiver: { track: { kind } } };
     this.transceivers.push(transceiver);
     return transceiver;
   }
@@ -756,16 +756,45 @@ describe('ProximityVoice', () => {
 
   it('releases a microphone still being processed as soon as it is disposed', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
-    vi.spyOn(console, 'warn').mockImplementation(() => {});
     FakeWorkletNode.starts = false;
     const voice = new ProximityVoice(new FakeBridge('a'));
     const resuming = voice.resume();
     while (!FakeContext.last.worklets.length) await settle();
     voice.dispose();
     expect(track.stop).toHaveBeenCalled();
-    await vi.runAllTimersAsync();
+    // Aborting clears the 5 s readiness timeout immediately instead of waiting on timers.
     await resuming;
+    expect(vi.getTimerCount()).toBe(0);
     vi.restoreAllMocks();
+  });
+
+  it('drops a peer whose remote offer creates no audio transceiver', async () => {
+    vi.stubGlobal(
+      'RTCPeerConnection',
+      class extends FakeConnection {
+        override async setRemoteDescription(d: { type: string }) {
+          if (d.type === 'offer') this.addTransceiver('video', { direction: 'recvonly' });
+          await super.setRemoteDescription(d);
+        }
+      },
+    );
+    const { bridge, voice } = await joined('b');
+    bridge.peers({ a: origin });
+    bridge.signal?.('a', { type: 'offer', connectionId: 'c1', sdp: 'v=0\r\n' });
+    await settle();
+    expect(voice.peerCount).toBe(0);
+    expect(FakeConnection.all[0]!.closed).toBe(true);
+    expect(bridge.sent).toEqual([]);
+  });
+
+  it('reuses the RNNoise WASM and worklet module across microphone toggles on the same context', async () => {
+    const fetchSpy = vi.fn(async () => new Response(WASM));
+    vi.stubGlobal('fetch', fetchSpy);
+    const { voice } = await joined('a');
+    await voice.setMicrophone(false);
+    await voice.setMicrophone(true);
+    expect(FakeContext.last.modules).toHaveLength(1);
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -778,6 +807,16 @@ describe('preferOpusVoice', () => {
     expect(preferOpusVoice('a=rtpmap:96 opus/48000/2\r\n')).toBe(
       'a=rtpmap:96 opus/48000/2\r\na=fmtp:96 useinbandfec=1;maxaveragebitrate=64000\r\n',
     );
+    expect(preferOpusVoice('a=rtpmap:96 opus/48000/2')).toBe(
+      'a=rtpmap:96 opus/48000/2\na=fmtp:96 useinbandfec=1;maxaveragebitrate=64000',
+    );
+    expect(preferOpusVoice('a=rtpmap:111 opus/48000/2\r\na=fmtp:111 foo=$&\r\n')).toBe(
+      'a=rtpmap:111 opus/48000/2\r\na=fmtp:111 foo=$&;useinbandfec=1;maxaveragebitrate=64000\r\n',
+    );
     expect(preferOpusVoice('a=rtpmap:0 PCMU/8000\r\n')).toBe('a=rtpmap:0 PCMU/8000\r\n');
+  });
+
+  it('handles zero cutoff in applyOcclusion without producing NaN', () => {
+    expect(applyOcclusion(0, 0.5)).toEqual({ cutoffHz: 0, gain: 0.7 });
   });
 });

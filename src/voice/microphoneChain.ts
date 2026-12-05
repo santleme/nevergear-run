@@ -40,18 +40,32 @@ export function createCompressor(context: AudioContext, settings: CompressorSett
   return node;
 }
 
+/** Reuses the validated WASM binary and registered worklet module across mic toggles on the same context. */
+const preparedSuppressor = new WeakMap<AudioContext, Promise<ArrayBuffer>>();
+
 /** Undefined when the browser cannot run RNNoise; the rest of the chain works without it. */
 async function createSuppressor(context: AudioContext): Promise<AudioWorkletNode | undefined> {
   if (!context.audioWorklet || context.sampleRate !== VOICE_SAMPLE_RATE) return undefined;
   try {
     // Imported on demand: the library needs AudioWorkletNode to exist as soon as it is loaded.
     const { loadRnnoise, RnnoiseWorkletNode } = await import('@sapphi-red/web-noise-suppressor');
-    const [wasmBinary] = await Promise.all([
-      loadRnnoise({ url: rnnoiseWasmUrl, simdUrl: rnnoiseSimdWasmUrl }),
-      context.audioWorklet.addModule(rnnoiseWorkletUrl),
-    ]);
-    // An error page instead of the file would otherwise only show as silence.
-    if (!WebAssembly.validate(wasmBinary)) throw new Error('RNNoise WASM is not valid');
+    let preparing = preparedSuppressor.get(context);
+    if (!preparing) {
+      const worklet = context.audioWorklet;
+      preparing = Promise.all([
+        loadRnnoise({ url: rnnoiseWasmUrl, simdUrl: rnnoiseSimdWasmUrl }),
+        worklet.addModule(rnnoiseWorkletUrl),
+      ]).then(([binary]) => {
+        // An error page instead of the file would otherwise only show as silence.
+        if (!WebAssembly.validate(binary)) throw new Error('RNNoise WASM is not valid');
+        return binary;
+      });
+      preparedSuppressor.set(context, preparing);
+      preparing.catch(() => {
+        if (preparedSuppressor.get(context) === preparing) preparedSuppressor.delete(context);
+      });
+    }
+    const wasmBinary = await preparing;
     const node = new RnnoiseWorkletNode(context, { maxChannels: 1, wasmBinary });
     node.channelCount = 1;
     node.channelCountMode = 'explicit';
@@ -62,15 +76,19 @@ async function createSuppressor(context: AudioContext): Promise<AudioWorkletNode
   }
 }
 
-/** Resolves to false if the processor does not report in time. The node must already be connected. */
-function whenReady(node: AudioWorkletNode): Promise<boolean> {
+/** Resolves to false if the processor does not report in time or is aborted. The node must already be connected. */
+function whenReady(node: AudioWorkletNode, signal?: AbortSignal): Promise<boolean> {
+  if (signal?.aborted) return Promise.resolve(false);
   return new Promise((resolve) => {
     const finish = (ready: boolean) => {
       clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
       node.port.onmessage = node.onprocessorerror = null;
       resolve(ready);
     };
+    const onAbort = () => finish(false);
     const timer = setTimeout(finish, SUPPRESSOR_TIMEOUT_MS, false);
+    signal?.addEventListener('abort', onAbort, { once: true });
     node.port.onmessage = ({ data }) => data === 'ready' && finish(true);
     node.onprocessorerror = () => finish(false);
   });
@@ -84,6 +102,7 @@ export async function createMicrophoneChain(
   context: AudioContext,
   input: MediaStream,
   suppress = true,
+  signal?: AbortSignal,
 ): Promise<MicrophoneChain> {
   let suppressor = suppress ? await createSuppressor(context) : undefined;
   let disposed = false;
@@ -123,14 +142,14 @@ export async function createMicrophoneChain(
     if (suppressor) {
       highpass.connect(suppressor);
       suppressor.connect(compressor);
-      if (await whenReady(suppressor)) {
+      if (await whenReady(suppressor, signal)) {
         // A processor that crashed outputs silence from then on, so go around it.
         suppressor.onprocessorerror = () => {
           console.warn('Voice noise suppression stopped');
           bypass();
         };
       } else {
-        console.warn('Voice noise suppression did not start');
+        if (!signal?.aborted) console.warn('Voice noise suppression did not start');
         bypass();
       }
     } else {

@@ -3,11 +3,30 @@ import type { PlayerPose3D, ProximityConfig } from './types.ts';
 export const DEFAULT_PROXIMITY: ProximityConfig = { refDistance: 1, maxDistance: 20, rolloffFactor: 1 };
 
 export function isFinitePose(pose: PlayerPose3D): boolean {
-  return [pose.x, pose.y, pose.z, pose.yawRad ?? 0].every(Number.isFinite);
+  return (
+    Number.isFinite(pose.x) &&
+    Number.isFinite(pose.y) &&
+    Number.isFinite(pose.z) &&
+    Number.isFinite(pose.yawRad ?? 0)
+  );
 }
 
 /** Replaces values a PannerNode would reject or that make no sense. */
 export function sanitizeConfig(config: Partial<ProximityConfig> = {}): ProximityConfig {
+  if (
+    config.refDistance !== undefined &&
+    config.maxDistance !== undefined &&
+    config.rolloffFactor !== undefined &&
+    Number.isFinite(config.refDistance) &&
+    Number.isFinite(config.maxDistance) &&
+    Number.isFinite(config.rolloffFactor) &&
+    config.refDistance >= 0 &&
+    config.maxDistance > config.refDistance &&
+    config.rolloffFactor >= 0 &&
+    config.rolloffFactor <= 1
+  ) {
+    return config as ProximityConfig;
+  }
   const pick = (value: number | undefined, fallback: number) =>
     value !== undefined && Number.isFinite(value) ? value : fallback;
   const refDistance = Math.max(0, pick(config.refDistance, DEFAULT_PROXIMITY.refDistance));
@@ -60,8 +79,10 @@ export function clampOcclusion(amount01: number): number {
 /** Muffles and attenuates a voice behind an obstacle, on top of the cutoff it already has. */
 export function applyOcclusion(cutoffHz: number, amount01: number): { cutoffHz: number; gain: number } {
   const amount = clampOcclusion(amount01);
+  const gain = 1 - (1 - OCCLUDED_GAIN) * amount;
+  if (!Number.isFinite(cutoffHz) || cutoffHz <= 0) return { cutoffHz: 0, gain };
   const blocked = Math.min(cutoffHz, OCCLUDED_CUTOFF_HZ);
-  return { cutoffHz: cutoffHz * (blocked / cutoffHz) ** amount, gain: 1 - (1 - OCCLUDED_GAIN) * amount };
+  return { cutoffHz: cutoffHz * (blocked / cutoffHz) ** amount, gain };
 }
 
 /** How far past `maxDistance`, and back inside it, a player has to go for the range state to change. */

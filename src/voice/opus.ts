@@ -21,6 +21,10 @@ export function preferOpusVoice(sdp: string): string {
   );
   for (const [key, value] of Object.entries(OPUS_VOICE_PARAMS)) params.set(key, String(value));
   const line = `a=fmtp:${payload} ${[...params].map(([key, value]) => (value ? `${key}=${value}` : key)).join(';')}`;
-  if (current !== undefined) return sdp.replace(fmtp, line);
-  return sdp.replace(new RegExp(`^(a=rtpmap:${payload} [^\\r\\n]*)(\\r?\\n)`, 'm'), `$1$2${line}$2`);
+  if (current !== undefined) return sdp.replace(fmtp, () => line);
+  const rtpmap = new RegExp(`^(a=rtpmap:${payload} [^\\r\\n]*)(\\r?\\n|$)`, 'm');
+  return sdp.replace(rtpmap, (_match, head: string, ending: string) => {
+    const nl = ending || (sdp.includes('\r\n') ? '\r\n' : '\n');
+    return `${head}${nl}${line}${ending}`;
+  });
 }
