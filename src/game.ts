@@ -17,7 +17,6 @@ import { RelayVoiceBridge } from './net/voiceBridge.ts';
 import { ProximityVoice } from './voice/proximityVoice.ts';
 import type { PlayerPose3D } from './voice/types.ts';
 import { ZONES } from './trail/map.ts';
-import { TRAIL_LENGTH } from './trail/math.ts';
 import { formatReport, validateTrail } from './trail/validate.ts';
 
 const element = <T extends HTMLElement>(id: string) => {
@@ -534,6 +533,7 @@ function resetRaceState(showStartScreen: boolean): void {
   stage?.restart();
   waitingToStart = showStartScreen && !preview;
   if (startScreen) startScreen.hidden = !waitingToStart;
+  if (waitingToStart) startButton?.focus();
   if (summaryPanel) summaryPanel.hidden = true;
 }
 
@@ -574,7 +574,7 @@ finishButton?.addEventListener('click', () => {
   if (!stage) return;
   waitingToStart = false;
   if (startScreen) startScreen.hidden = true;
-  stage.jumpTo(TRAIL_LENGTH);
+  stage.jumpTo(stage.map.length);
   canvas.focus();
 });
 optionalElement<HTMLButtonElement>('restart-button')?.addEventListener('click', () => {

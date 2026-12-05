@@ -27,12 +27,12 @@ describe('game.html', () => {
 
   it('includes the start screen overlay hidden on initial load and start button', () => {
     const html = read('game.html');
-    expect(html).toContain('<div id="start-screen" hidden>');
-    expect(html).toContain('id="start-button"');
+    expect(html).toMatch(/<div id="start-screen"[^>]*\bhidden\b[^>]*>/);
+    expect(html).toMatch(/<button id="start-button"[^>]*\bdisabled\b[^>]*>/);
   });
 
-  it('includes the finish button', () => {
+  it('includes the finish button disabled until assets load', () => {
     const html = read('game.html');
-    expect(html).toContain('id="finish-button"');
+    expect(html).toMatch(/<button id="finish-button"[^>]*\bdisabled\b[^>]*>/);
   });
 });
