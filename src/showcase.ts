@@ -25,6 +25,8 @@ type LoadedSample = {
   mixer?: THREE.AnimationMixer;
 };
 
+const BASE = (import.meta.env?.BASE_URL ?? '/').replace(/\/?$/, '/');
+
 const samples: Record<Mode, { title: string; foot: string; ground: string; sky: string; items: AssetSample[] }> = {
   characters: {
     title: 'Corredores · amostras reais',
@@ -36,7 +38,7 @@ const samples: Record<Mode, { title: string; foot: string; ground: string; sky: 
         id: 'mini',
         title: 'Mini Characters',
         pack: 'Kenney · v2.0 · CC0',
-        file: '/assets/showcase/kenney-mini/character-male-a.glb',
+        file: `${BASE}assets/showcase/kenney-mini/character-male-a.glb`,
         size: '245 KB + atlas 11 KB',
         note: 'Silhueta pequena e amigável, próxima de um Mii. Bom ponto de partida para o corredor principal.',
         detail: '32 clips · walk e sprint',
@@ -49,7 +51,7 @@ const samples: Record<Mode, { title: string; foot: string; ground: string; sky: 
         id: 'blocky',
         title: 'Blocky Characters',
         pack: 'Kenney · v2.0 · CC0',
-        file: '/assets/showcase/kenney-blocky/character-a.glb',
+        file: `${BASE}assets/showcase/kenney-blocky/character-a.glb`,
         size: '114 KB + atlas 20 KB',
         note: 'Volumes cúbicos e leitura forte de longe; a opção mais leve para vários corredores.',
         detail: '27 clips · rig por peças',
@@ -62,7 +64,7 @@ const samples: Record<Mode, { title: string; foot: string; ground: string; sky: 
         id: 'kaykit',
         title: 'Adventurers · Knight',
         pack: 'KayKit · v1.0 · CC0',
-        file: '/assets/showcase/kaykit-adventurers/Knight.glb',
+        file: `${BASE}assets/showcase/kaykit-adventurers/Knight.glb`,
         size: '3.66 MB',
         note: 'Mais detalhado e com tema de fantasia; compara o acabamento com os modelos de brinquedo.',
         detail: 'GLB rigged · clips do pack',
@@ -74,7 +76,7 @@ const samples: Record<Mode, { title: string; foot: string; ground: string; sky: 
         id: 'avatar',
         title: 'Crimsom · 100Avatars',
         pack: 'Polygonal Mind · R1 · VRM · CC0',
-        file: '/assets/showcase/100avatars/100Avatars_001_Crimsom.vrm',
+        file: `${BASE}assets/showcase/100avatars/100Avatars_001_Crimsom.vrm`,
         size: '1.65 MB',
         note: 'Avatar estilizado com corpo humanoide VRM; oferece mais identidade pessoal que o visual geométrico.',
         detail: 'VRM original · sem clip',
@@ -93,7 +95,7 @@ const samples: Record<Mode, { title: string; foot: string; ground: string; sky: 
         id: 'nature',
         title: 'Oak',
         pack: 'Kenney Nature Kit · CC0',
-        file: '/assets/showcase/kenney-nature/tree_oak.glb',
+        file: `${BASE}assets/showcase/kenney-nature/tree_oak.glb`,
         size: '14.6 KB',
         note: 'Forma simples e cor chapada; aguenta cópias repetidas sem chamar mais atenção que a pista.',
         detail: 'GLB original · 1 peça do pack',
@@ -105,7 +107,7 @@ const samples: Record<Mode, { title: string; foot: string; ground: string; sky: 
         id: 'kaykit-forest',
         title: 'Tree 1A · Color 1',
         pack: 'KayKit Forest Nature · CC0',
-        file: '/assets/showcase/kaykit-forest/Tree_1_A_Color1.glb',
+        file: `${BASE}assets/showcase/kaykit-forest/Tree_1_A_Color1.glb`,
         size: '67.5 KB',
         note: 'Folhagem em camadas e atlas de cor. Esta é uma peça extraída de um modelo composto para manter a amostra pequena.',
         detail: 'Recorte 3D · 1 peça do pack',
@@ -117,7 +119,7 @@ const samples: Record<Mode, { title: string; foot: string; ground: string; sky: 
         id: 'scitizia',
         title: 'Pinheiro',
         pack: 'Scitizia Nature 64 · CC0',
-        file: '/assets/showcase/scitizia/pinheiro.glb',
+        file: `${BASE}assets/showcase/scitizia/pinheiro.glb`,
         size: '10.2 KB',
         note: 'Árvore angular com sombreado assado; puxa a trilha para o visual N64/PS1.',
         detail: 'GLB original · filtro pixel nesta vista',
@@ -155,14 +157,39 @@ const assetGrid = assetGridElement;
 const scene = new THREE.Scene();
 scene.background = new THREE.Color(samples.characters.sky);
 const camera = new THREE.PerspectiveCamera(36, 1, 0.1, 100);
-const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: false });
-renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
-renderer.outputColorSpace = THREE.SRGBColorSpace;
-renderer.toneMapping = THREE.ACESFilmicToneMapping;
-renderer.toneMappingExposure = 1.12;
-renderer.shadowMap.enabled = true;
-renderer.shadowMap.type = THREE.PCFShadowMap;
 
+function setStatus(message: string, visible = true): void {
+  status.textContent = message;
+  status.hidden = !visible;
+}
+
+function createRenderer(): THREE.WebGLRenderer | undefined {
+  try {
+    const next = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: false });
+    next.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    next.outputColorSpace = THREE.SRGBColorSpace;
+    next.toneMapping = THREE.ACESFilmicToneMapping;
+    next.toneMappingExposure = 1.12;
+    next.shadowMap.enabled = true;
+    next.shadowMap.type = THREE.PCFShadowMap;
+    return next;
+  } catch (error) {
+    console.error('Falha ao iniciar WebGL no comparador de assets', error);
+    setStatus('Não foi possível iniciar o WebGL neste navegador.');
+    modeButtons.forEach((button) => {
+      button.disabled = true;
+    });
+    if (resetButton) resetButton.disabled = true;
+    return undefined;
+  }
+}
+
+const maybeRenderer = createRenderer();
+if (maybeRenderer) {
+  initShowcase(maybeRenderer);
+}
+
+function initShowcase(renderer: THREE.WebGLRenderer): void {
 const hemisphere = new THREE.HemisphereLight(0xe2f7ff, 0x68894f, 2.25);
 scene.add(hemisphere);
 
@@ -203,12 +230,9 @@ const loadedSamples: LoadedSample[] = [];
 const pendingSamples = new Set<string>();
 const failedSamples = new Set<string>();
 let activeMode: Mode = 'characters';
+let renderedMode: Mode | undefined;
 let loadGeneration = 0;
-
-function setStatus(message: string, visible = true): void {
-  status.textContent = message;
-  status.hidden = !visible;
-}
+let frameId = 0;
 
 function disposeObject(root: THREE.Object3D): void {
   root.traverse((node) => {
@@ -332,7 +356,30 @@ function removeSample(id: string): void {
   updateStageCount();
 }
 
+function syncCardButtons(items: AssetSample[]): void {
+  for (const sample of items) {
+    const button = assetGrid.querySelector<HTMLButtonElement>(`[data-toggle="${sample.id}"]`);
+    if (!button) continue;
+    const loaded = loadedSamples.some((asset) => asset.sample.id === sample.id);
+    const pending = pendingSamples.has(sample.id);
+    button.setAttribute('aria-pressed', String(loaded));
+    button.disabled = pending;
+    button.textContent = pending
+      ? 'Carregando…'
+      : loaded
+        ? 'Remover do palco'
+        : failedSamples.has(sample.id)
+          ? 'Tentar de novo'
+          : 'Adicionar ao palco';
+  }
+}
+
 function renderCards(items: AssetSample[]): void {
+  if (renderedMode === activeMode && assetGrid.children.length === items.length) {
+    syncCardButtons(items);
+    return;
+  }
+  renderedMode = activeMode;
   assetGrid.innerHTML = items.map((sample, index) => (
     '<article class="asset-card" data-card="' + sample.id + '">' +
       '<span class="asset-index">AMOSTRA ' + String(index + 1).padStart(2, '0') + ' · CC0</span>' +
@@ -340,9 +387,7 @@ function renderCards(items: AssetSample[]): void {
       '<span class="pack-name">' + sample.pack + '</span>' +
       '<p class="asset-note">' + sample.note + '</p>' +
       '<div class="asset-meta"><span>' + sample.size + '</span><span>' + sample.detail + '</span></div>' +
-      '<button class="toggle-asset" type="button" data-toggle="' + sample.id + '" aria-pressed="' + String(loadedSamples.some((asset) => asset.sample.id === sample.id)) + '"' + (pendingSamples.has(sample.id) ? ' disabled' : '') + '>' +
-        (pendingSamples.has(sample.id) ? 'Carregando…' : loadedSamples.some((asset) => asset.sample.id === sample.id) ? 'Remover do palco' : failedSamples.has(sample.id) ? 'Tentar de novo' : 'Adicionar ao palco') +
-      '</button>' +
+      '<button class="toggle-asset" type="button" data-toggle="' + sample.id + '" aria-pressed="false"></button>' +
       '<a href="' + sample.source + '" target="_blank" rel="noreferrer">Abrir origem ↗</a>' +
     '</article>'
   )).join('');
@@ -355,6 +400,7 @@ function renderCards(items: AssetSample[]): void {
       else loadSample(sample, loadGeneration);
     });
   });
+  syncCardButtons(items);
 }
 
 function loadSample(sample: AssetSample, generation: number): void {
@@ -466,14 +512,25 @@ const requestedMode = new URLSearchParams(location.search).get('mode');
 loadMode(requestedMode === 'environment' ? 'environment' : 'characters');
 
 function animate(): void {
-  requestAnimationFrame(animate);
+  frameId = requestAnimationFrame(animate);
   const now = performance.now();
-  const delta = Math.min((now - previousFrameTime) / 1000, 0.05);
+  const delta = Math.min(Math.max((now - previousFrameTime) / 1000, 0), 0.05);
   previousFrameTime = now;
   loadedSamples.forEach((asset) => asset.mixer?.update(delta));
   controls.update();
   renderer.render(scene, camera);
 }
+window.addEventListener('pagehide', () => {
+  loadGeneration += 1;
+  cancelAnimationFrame(frameId);
+  resizeObserver.disconnect();
+  window.removeEventListener('resize', resize);
+  clearSamples();
+  disposeObject(ground);
+  controls.dispose();
+  renderer.dispose();
+});
 let previousFrameTime = performance.now();
 animate();
+}
 

@@ -205,7 +205,8 @@ export class TrailMap {
 
   private inside(x: number, z: number): boolean {
     let inside = false;
-    for (let i = 0, j = this.lut.length - 4; i < this.lut.length; j = i, i += 4) {
+    const last = Math.floor((this.lut.length - 1) / 4) * 4;
+    for (let i = 0, j = last; i < this.lut.length; j = i, i += 4) {
       const a = this.lut[i]!.pos;
       const b = this.lut[j]!.pos;
       if (a.z > z !== b.z > z && x < ((b.x - a.x) * (z - a.z)) / (b.z - a.z) + a.x) inside = !inside;

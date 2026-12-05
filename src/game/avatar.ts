@@ -13,7 +13,8 @@ const DANCE_FADE_S = 0.25;
 const HOP_M = 0.22;
 const HOPS_PER_S = 2;
 const HEIGHT_M = 1.72;
-const ROOT = '/assets/kenney/characters';
+const BASE = (import.meta.env?.BASE_URL ?? '/').replace(/\/?$/, '/');
+const ROOT = `${BASE}assets/kenney/characters`;
 
 export class CharacterRig {
   readonly root = new THREE.Group();
@@ -105,5 +106,28 @@ export class CharacterAssets {
     const model = this.models.get(character);
     if (!model) throw new Error(`Personagem não carregado: ${character}`);
     return new CharacterRig(model);
+  }
+
+  dispose(): void {
+    const geometries = new Set<THREE.BufferGeometry>();
+    const materials = new Set<THREE.Material>();
+    const textures = new Set<THREE.Texture>();
+    for (const model of this.models.values()) {
+      model.scene.traverse((node) => {
+        if (!(node instanceof THREE.Mesh)) return;
+        geometries.add(node.geometry);
+        const list = Array.isArray(node.material) ? node.material : [node.material];
+        for (const material of list) {
+          materials.add(material);
+          for (const value of Object.values(material)) {
+            if (value instanceof THREE.Texture) textures.add(value);
+          }
+        }
+      });
+    }
+    geometries.forEach((geometry) => geometry.dispose());
+    textures.forEach((texture) => texture.dispose());
+    materials.forEach((material) => material.dispose());
+    this.models.clear();
   }
 }

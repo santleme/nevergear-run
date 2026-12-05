@@ -147,6 +147,10 @@ export class TrailWorld {
     if ((joggerCount > 0 || oncomingCount > 0) && options.course.length <= behind) {
       throw new RangeError(`course.length must exceed ${behind} when ambient runners are enabled`);
     }
+    const maxAhead = Math.min(WINDOW_AHEAD, options.course.length - behind);
+    if (respawnAhead && (joggerCount > 0 || oncomingCount > 0) && respawnAhead[1] > maxAhead) {
+      throw new RangeError(`respawnAhead[1] must not exceed ${maxAhead}`);
+    }
     const rivals = options.rivals ?? RIVALS;
     for (const profile of rivals) {
       if (!Number.isFinite(profile.endurance) || !(profile.endurance > 0)) {
@@ -245,8 +249,13 @@ export class TrailWorld {
     this.steps += 1;
     for (const runner of this.runners)
       runner.last = { distance: runner.distance, lane: runner.lane, generation: runner.generation };
-    // Front to back, so a follower is held against where its leader is now.
-    const order = [...this.runners].sort((a, b) => b.distance - a.distance);
+    // Front to back along each runner's direction of travel, so followers read their leader's new position.
+    const order = [...this.runners].sort((a, b) => {
+      const aOncoming = a.role === 'oncoming';
+      const bOncoming = b.role === 'oncoming';
+      if (aOncoming !== bOncoming) return aOncoming ? 1 : -1;
+      return aOncoming ? a.distance - b.distance : b.distance - a.distance;
+    });
     for (const runner of order) {
       if (runner.role === 'spectator') {
         runner.gait = Math.abs(lapDelta(player.distance, runner.s, this.course.length)) < CHEER_RANGE ? 'cheer' : 'idle';
