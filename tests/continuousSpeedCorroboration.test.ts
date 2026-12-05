@@ -85,6 +85,26 @@ describe('ContinuousSpeedEstimator torso corroboration', () => {
     expect(maxSpeed).toBeLessThan(0.05);
   });
 
+  it('rejects single-shoulder waving on a slow 6 fps camera when the stride fit lacks samples', () => {
+    const pipeline = new RunPipeline();
+    let maxRaw = 0;
+    let maxSmoothed = 0;
+    for (let frame = 0; frame <= 36; frame += 1) {
+      const ms = Math.round((frame * 1000) / 6);
+      const t = ms / 1000;
+      const wave = 0.012 * Math.sin(2 * Math.PI * 2.4 * t);
+      const base = pose(ms, { hiddenLandmarks: [0, 23, 24] });
+      const landmarks = base.landmarks.map((point, index) =>
+        index === 11 ? { ...point, y: point.y + wave } : point,
+      );
+      const { continuous } = pipeline.update({ ...base, landmarks });
+      maxRaw = Math.max(maxRaw, continuous.speedMps);
+      maxSmoothed = Math.max(maxSmoothed, continuous.smoothedSpeedMps);
+    }
+    expect(maxRaw).toBe(0);
+    expect(maxSmoothed).toBe(0);
+  });
+
   it('still rejects single-shoulder waving when combined with opposing half-frequency tilt', () => {
     const estimator = new ContinuousSpeedEstimator();
     let maxSpeed = 0;

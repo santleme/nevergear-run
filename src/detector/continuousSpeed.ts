@@ -620,8 +620,12 @@ export class ContinuousSpeedEstimator {
       return smoothstep(CORROBORATION_GATE_START, CORROBORATION_GATE_FULL, best);
     }
     const separated = fitStepWithoutStride(this.verticalHistory, this.tiltHistory, nowMs, frequencyHz);
-    if (!separated) return 1;
-    const { mid, tilt } = separated;
+    const fallbackTilt = separated
+      ? undefined
+      : harmonicWindowFit(this.tiltHistory, nowMs, windowMs, frequencyHz, reachMs, originMs);
+    if (!separated && !fallbackTilt) return 1;
+    const mid = separated ? separated.mid : shoulderFit;
+    const tilt = separated ? separated.tilt : fallbackTilt!;
     const leftCos = mid.cos + tilt.cos;
     const leftSin = mid.sin + tilt.sin;
     const rightCos = mid.cos - tilt.cos;
