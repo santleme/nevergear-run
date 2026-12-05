@@ -334,6 +334,56 @@ describe('ContinuousSpeedEstimator torso corroboration', () => {
     },
   );
 
+  it('keeps speed after a 120 spm jump at uneven 10–18 fps when ascent shifts shoulder cadence', () => {
+    const steps = [56, 74, 100, 88, 62];
+    const resume = new RunPipeline();
+    const jumps: number[] = [];
+    let minRaw = Infinity;
+    let minSmoothed = Infinity;
+    let ms = 0;
+    let frame = 0;
+    while (ms <= 9000) {
+      const airborne = ms > 5400 && ms < 5900;
+      const result = resume.update(
+        lowBounceKneePose(ms, 2.0, {
+          riseSw: airborne ? hopSw(ms, 5400) : 0,
+          bounceOn: !airborne,
+          kneeOn: !airborne,
+        }),
+      );
+      if (result.events.some((event) => event.type === 'jump')) jumps.push(ms);
+      if (jumps.length > 0) {
+        minRaw = Math.min(minRaw, result.continuous.speedMps);
+        minSmoothed = Math.min(minSmoothed, result.continuous.smoothedSpeedMps);
+      }
+      ms += steps[frame % steps.length]!;
+      frame += 1;
+    }
+    expect(jumps).toHaveLength(1);
+    expect(minRaw).toBeGreaterThan(1.6);
+    expect(minSmoothed).toBeGreaterThan(1.6);
+
+    const stop = new RunPipeline();
+    let maxSettled = 0;
+    ms = 0;
+    frame = 0;
+    while (ms <= 9000) {
+      const preJump = ms <= 5400;
+      const airborne = ms > 5400 && ms < 5900;
+      const result = stop.update(
+        lowBounceKneePose(ms, 2.0, {
+          riseSw: airborne ? hopSw(ms, 5400) : 0,
+          bounceOn: preJump,
+          kneeOn: preJump,
+        }),
+      );
+      if (ms >= 7000) maxSettled = Math.max(maxSettled, result.continuous.smoothedSpeedMps);
+      ms += steps[frame % steps.length]!;
+      frame += 1;
+    }
+    expect(maxSettled).toBeLessThan(0.1);
+  });
+
   it('brakes quickly after a jump in a knee-corroborated run when the player stops on landing', () => {
     const pipeline = new RunPipeline();
     const jumps: number[] = [];

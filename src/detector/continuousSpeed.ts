@@ -556,7 +556,7 @@ export class ContinuousSpeedEstimator {
   private suspendedEvidence?: Evidence;
   private suspensionStartedAtMs?: number;
   private lastRun?: { evidence: Evidence; atMs: number };
-  private lastKneeCorroboratedAtMs?: number;
+  private lastKneeCorroborated?: { atMs: number; frequencyHz: number; periodicity01: number };
   private jumpHold?: { evidence: Evidence; untilMs: number; lastStrideAtMs: number; landedAtMs?: number };
   private kneeJumpBridge?: { afterMs: number; untilMs: number };
   private frequencyMemory?: { frequencyHz: number; periodicity01: number; notAfterMs: number };
@@ -603,21 +603,25 @@ export class ContinuousSpeedEstimator {
         const freshKnees =
           fresh !== undefined &&
           fresh.speedMps > 0 &&
-          this.lastKneeCorroboratedAtMs !== undefined &&
-          nowMs - this.lastKneeCorroboratedAtMs <= KNEE_JUMP_RECOGNITION_MS;
+          this.lastKneeCorroborated !== undefined &&
+          nowMs - this.lastKneeCorroborated.atMs <= KNEE_JUMP_RECOGNITION_MS;
         this.kneeJumpBridge = freshKnees ? { afterMs: nowMs, untilMs: nowMs + MAX_KNEE_JUMP_HOLD_MS } : undefined;
         this.suspendedEvidence = fresh ?? this.jumpHold?.evidence ?? ZERO_EVIDENCE;
-        if (this.suspendedEvidence.frequencyHz > 0) {
+        // During takeoff ascent, a whole-body lift can overwrite `lastRun` with a slightly skewed
+        // cadence before the jump is recognized. Keep the last directly knee-corroborated rhythm
+        // in `frequencyMemory` so post-landing knee bridging does not stall near the 120 spm edge.
+        const memorySource = freshKnees ? this.lastKneeCorroborated! : this.suspendedEvidence;
+        if (memorySource.frequencyHz > 0) {
           this.frequencyMemory = {
-            frequencyHz: this.suspendedEvidence.frequencyHz,
-            periodicity01: this.suspendedEvidence.periodicity01,
+            frequencyHz: memorySource.frequencyHz,
+            periodicity01: memorySource.periodicity01,
             notAfterMs: nowMs + FREQUENCY_MEMORY_MS,
           };
         } else {
           this.frequencyMemory = undefined;
         }
       } else {
-        if (this.frequencyMemory && this.suspendedEvidence.frequencyHz > 0) {
+        if (this.frequencyMemory) {
           this.frequencyMemory.notAfterMs = nowMs + FREQUENCY_MEMORY_MS;
         }
         if (this.kneeJumpBridge) this.kneeJumpBridge.afterMs = nowMs;
@@ -639,7 +643,13 @@ export class ContinuousSpeedEstimator {
       const measured = this.measure(nowMs, options.corroborated, !staleBridgeCadence);
       if (measured.covered && measured.frequencyMeasured && !measured.kneeBridged) {
         this.lastRun = { evidence: measured, atMs: nowMs };
-        if (measured.kneeCorroborated) this.lastKneeCorroboratedAtMs = nowMs;
+        if (measured.kneeCorroborated && measured.frequencyHz > 0) {
+          this.lastKneeCorroborated = {
+            atMs: nowMs,
+            frequencyHz: measured.frequencyHz,
+            periodicity01: measured.periodicity01,
+          };
+        }
       }
       // While the tracker bridges a landed run it publishes its assumed pace, not a measurement —
       // that presence only keeps the pre-landing speed standing. The hold ends when fresh cadence
@@ -658,10 +668,18 @@ export class ContinuousSpeedEstimator {
             options.corroborated.confidence01 > 0));
       if (this.jumpHold) {
         this.jumpHold.landedAtMs ??= nowMs;
+        const prevVertical =
+          this.verticalHistory.length >= 2 ? this.verticalHistory[this.verticalHistory.length - 2] : undefined;
+        const hasSettlePair = prevVertical !== undefined && prevVertical.t >= this.jumpHold.landedAtMs;
+        const settleWindowMs = hasSettlePair
+          ? Math.max(POST_LANDING_SETTLE_MS, nowMs - prevVertical.t)
+          : POST_LANDING_SETTLE_MS;
         const postLandingQuiet =
           !options.corroborated &&
           nowMs - this.jumpHold.landedAtMs >= POST_LANDING_SETTLE_MS &&
-          rms(this.verticalHistory, nowMs, POST_LANDING_SETTLE_MS, true) < DISPLACEMENT_GATE_START;
+          hasSettlePair &&
+          rms(this.verticalHistory, nowMs, settleWindowMs, true, this.jumpHold.landedAtMs - 1) <
+            DISPLACEMENT_GATE_START;
         if (freshCadenceOffered || options.bridgeWithdrawn || postLandingQuiet || nowMs > this.jumpHold.untilMs)
           this.jumpHold = undefined;
         else if (
@@ -1063,7 +1081,7 @@ export class ContinuousSpeedEstimator {
     this.suspendedEvidence = undefined;
     this.suspensionStartedAtMs = undefined;
     this.lastRun = undefined;
-    this.lastKneeCorroboratedAtMs = undefined;
+    this.lastKneeCorroborated = undefined;
     this.jumpHold = undefined;
     this.kneeJumpBridge = undefined;
     this.frequencyMemory = undefined;

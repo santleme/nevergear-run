@@ -232,13 +232,12 @@ function handleSnapshot(now: number): void {
   const gait = walkReading.walking && run.locomotion.gait === 'still' ? 'walk' : run.locomotion.gait;
   armsUp = arms.update(clean.landmarks, now);
   const advice = framingAdvice(clean);
-  setCameraStatus(
-    headWarning.update(clean)
-      ? 'Sua cabeça saiu da imagem'
-      : advice
-        ? ADVICE[advice]
-        : CAMERA_READY_STATUS,
-  );
+  const warning = headWarning.update(clean)
+    ? 'Sua cabeça saiu da imagem'
+    : advice
+      ? ADVICE[advice]
+      : undefined;
+  setCameraStatus(warning ?? CAMERA_READY_STATUS);
   const cadenceSpm = run.continuous.periodicity01 >= 0.3 ? run.continuous.cadenceSpm : walkSpm;
   telemetry = {
     gait,
@@ -265,7 +264,8 @@ function handleSnapshot(now: number): void {
           : run.locomotion.gait === 'walk'
             ? 'balanço'
             : 'parado';
-    setWalkDebug(`${gait.toUpperCase()} (${ch}) · ${Math.round(cadenceSpm)} spm · [${pts || 'sem pontos'}]`);
+    const diagnostic = `${gait.toUpperCase()} (${ch}) · ${Math.round(cadenceSpm)} spm · [${pts || 'sem pontos'}]`;
+    setWalkDebug(warning ?? diagnostic, warning ? `${warning} · ${diagnostic}` : '');
   }
   setStateLabel();
 }
@@ -758,6 +758,7 @@ async function validateRuntime(trail: TrailScene): Promise<void> {
 async function startGame(): Promise<void> {
   buildChoices();
   cameraButton.disabled = true;
+  characterSelect.disabled = true;
   if (appearanceForm) appearanceForm.disabled = true;
   if (assetStatus) assetStatus.textContent = 'Carregando personagens e cenário…';
   try {
@@ -771,6 +772,7 @@ async function startGame(): Promise<void> {
       return;
     }
     if (appearanceForm) appearanceForm.disabled = false;
+    characterSelect.disabled = false;
     cameraButton.disabled = false;
     if (assetStatus) assetStatus.textContent = `${CHARACTERS.length} personagens Kenney Mini`;
     setCameraStatus('Ligue a câmera para jogar ou segure Espaço para pré-visualizar');
