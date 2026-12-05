@@ -17,6 +17,7 @@ import { RelayVoiceBridge } from './net/voiceBridge.ts';
 import { ProximityVoice } from './voice/proximityVoice.ts';
 import type { PlayerPose3D } from './voice/types.ts';
 import { ZONES } from './trail/map.ts';
+import { TRAIL_LENGTH } from './trail/math.ts';
 import { formatReport, validateTrail } from './trail/validate.ts';
 
 const element = <T extends HTMLElement>(id: string) => {
@@ -33,6 +34,7 @@ const cameraOverlay = optionalElement<HTMLCanvasElement>('camera-overlay');
 const walkDebug = optionalElement<HTMLElement>('walk-debug');
 const cameraButton = element<HTMLButtonElement>('camera-button');
 const cameraStatus = optionalElement<HTMLElement>('camera-status');
+const finishButton = optionalElement<HTMLButtonElement>('finish-button');
 const assetStatus = optionalElement<HTMLElement>('asset-status');
 const gaitStatus = optionalElement<HTMLElement>('gait-status');
 const distanceOutput = optionalElement<HTMLElement>('distance-output');
@@ -43,6 +45,9 @@ const progressBar = optionalElement<HTMLElement>('race-progress');
 const finishStatus = optionalElement<HTMLElement>('finish-status');
 const zoneOutput = optionalElement<HTMLElement>('zone-output');
 const endButton = optionalElement<HTMLButtonElement>('end-button');
+const startScreen = optionalElement<HTMLElement>('start-screen');
+const startButton = optionalElement<HTMLButtonElement>('start-button');
+const startSubtitle = optionalElement<HTMLElement>('start-subtitle');
 const summaryPanel = optionalElement<HTMLElement>('summary');
 const summaryMeasured = optionalElement<HTMLElement>('summary-measured');
 const summaryEstimated = optionalElement<HTMLElement>('summary-estimated');
@@ -91,6 +96,7 @@ let lastVoiceTick = 0;
 let session = new SessionStats();
 let lastHud: RaceHud | undefined;
 let ended = false;
+let waitingToStart = false;
 let finishedAt: number | undefined;
 let armsUp = false;
 let net: NetClient | undefined;
@@ -446,8 +452,10 @@ window.addEventListener('keydown', (event) => {
   }
   if (event.code === 'Space' && (event.target === document.body || event.target === canvas)) {
     event.preventDefault();
-    manualRun = true;
-    setStateLabel();
+    if (!waitingToStart) {
+      manualRun = true;
+      setStateLabel();
+    }
   }
   if (event.code === 'ArrowLeft' || event.code === 'KeyA') stage?.moveLane(-1);
   if (event.code === 'ArrowRight' || event.code === 'KeyD') stage?.moveLane(1);
@@ -515,10 +523,28 @@ function rows(list: HTMLElement, entries: Array<[string, string]>): void {
   );
 }
 
+function resetRaceState(showStartScreen: boolean): void {
+  ended = false;
+  finishedAt = undefined;
+  lastHud = undefined;
+  manualRun = false;
+  armsUp = false;
+  coastSpeedMps = 0;
+  session = new SessionStats();
+  stage?.restart();
+  waitingToStart = showStartScreen && !preview;
+  if (startScreen) startScreen.hidden = !waitingToStart;
+  if (summaryPanel) summaryPanel.hidden = true;
+}
+
 function endSession(): void {
   if (ended || !lastHud) return;
   ended = true;
-  if (!summaryPanel || !summaryMeasured || !summaryEstimated || !summaryNote) return;
+  if (!summaryPanel || !summaryMeasured || !summaryEstimated || !summaryNote) {
+    if (startSubtitle) startSubtitle.textContent = 'Corrida concluída! Clique em Start para correr novamente.';
+    resetRaceState(true);
+    return;
+  }
   const weight = weightKg();
   const result = session.summary(weight);
   rows(summaryMeasured, [
@@ -540,14 +566,19 @@ function endSession(): void {
 }
 
 endButton?.addEventListener('click', endSession);
+startButton?.addEventListener('click', () => {
+  resetRaceState(false);
+  canvas.focus();
+});
+finishButton?.addEventListener('click', () => {
+  if (!stage) return;
+  waitingToStart = false;
+  if (startScreen) startScreen.hidden = true;
+  stage.jumpTo(TRAIL_LENGTH);
+  canvas.focus();
+});
 optionalElement<HTMLButtonElement>('restart-button')?.addEventListener('click', () => {
-  ended = false;
-  finishedAt = undefined;
-  lastHud = undefined;
-  coastSpeedMps = 0;
-  session = new SessionStats();
-  if (summaryPanel) summaryPanel.hidden = true;
-  stage?.restart();
+  resetRaceState(false);
 });
 
 function leaveRoom(): void {
@@ -703,12 +734,12 @@ function animate(now: number): void {
     : effectiveTelemetry;
   const finished = lastHud?.finished ?? false;
   const hud = stage.update(dt, preview && !manualRun ? { ...frame, speedMps: 0 } : frame, {
-    dance: finished || ended || armsUp,
-    stopped: finished || ended,
+    dance: !waitingToStart && (finished || ended || armsUp),
+    stopped: waitingToStart || finished || ended,
     inspecting: preview,
   });
   lastHud = hud;
-  if (!ended) {
+  if (!ended && !waitingToStart) {
     session.update(dt, { speed: hud.speed, cadenceSpm: frame.cadenceSpm, simulated: manualRun });
     // Rivals move in 50 ms steps: wait a moment so a photo finish is settled before freezing the place.
     finishedAt = hud.finished ? (finishedAt ?? now) : undefined;
@@ -757,8 +788,10 @@ async function validateRuntime(trail: TrailScene): Promise<void> {
 
 async function startGame(): Promise<void> {
   buildChoices();
+  if (startButton) startButton.disabled = true;
   cameraButton.disabled = true;
   characterSelect.disabled = true;
+  if (finishButton) finishButton.disabled = true;
   if (appearanceForm) appearanceForm.disabled = true;
   if (assetStatus) assetStatus.textContent = 'Carregando personagens e cenário…';
   try {
@@ -771,9 +804,11 @@ async function startGame(): Promise<void> {
       nextStage.dispose();
       return;
     }
+    if (startButton) startButton.disabled = false;
     if (appearanceForm) appearanceForm.disabled = false;
     characterSelect.disabled = false;
     cameraButton.disabled = false;
+    if (finishButton) finishButton.disabled = false;
     if (assetStatus) assetStatus.textContent = `${CHARACTERS.length} personagens Kenney Mini`;
     setCameraStatus('Ligue a câmera para jogar ou segure Espaço para pré-visualizar');
     if (endButton) endButton.disabled = false;
