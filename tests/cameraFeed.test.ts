@@ -1,0 +1,73 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { STALE_AFTER_MS, watchCamera } from '../src/vision/cameraFeed.ts';
+
+let clock = 0;
+beforeEach(() => void vi.spyOn(performance, 'now').mockImplementation(() => clock));
+afterEach(() => void vi.restoreAllMocks());
+
+function rig(frame: (now: number) => void = () => {}) {
+  const pending = new Map<number, (now: number) => void>();
+  let handle = 0;
+  let endings = 0;
+  const video = {
+    readyState: 4,
+    requestVideoFrameCallback: (callback: (now: number) => void) => (pending.set(++handle, callback), handle),
+    cancelVideoFrameCallback: (id: number) => void pending.delete(id),
+  };
+  const track = new EventTarget();
+  const feed = watchCamera(video as unknown as HTMLVideoElement, track as MediaStreamTrack, {
+    frame,
+    ended: () => void (endings += 1),
+  });
+  const deliver = (now: number) => {
+    clock = now;
+    const due = [...pending.values()];
+    pending.clear();
+    due.forEach((callback) => callback(now));
+  };
+  return { video, track, feed, deliver, pending, endings: () => endings };
+}
+
+describe('camera feed', () => {
+  it('goes stale when frames stop and recovers when they return', () => {
+    const { feed, deliver } = rig();
+    expect(feed.stale(0)).toBe(true);
+    deliver(1000);
+    expect(feed.stale(1000 + STALE_AFTER_MS - 1)).toBe(false);
+    expect(feed.stale(1000 + STALE_AFTER_MS)).toBe(true);
+    deliver(5000);
+    expect(feed.stale(5001)).toBe(false);
+  });
+
+  it('keeps listening through a frame that is not ready', () => {
+    const seen: number[] = [];
+    const { video, deliver } = rig((now) => void seen.push(now));
+    video.readyState = 1;
+    deliver(1);
+    video.readyState = 4;
+    deliver(2);
+    expect(seen).toEqual([2]);
+  });
+
+  it('keeps listening after a frame that threw, which does not count as measured', () => {
+    let broken = true;
+    const { feed, deliver } = rig(() => {
+      if (broken) throw new Error('detector failed');
+    });
+    expect(() => deliver(1)).toThrow('detector failed');
+    expect(feed.stale(2)).toBe(true);
+    broken = false;
+    deliver(3);
+    expect(feed.stale(4)).toBe(false);
+  });
+
+  it('reports a track that ended, and nothing once stopped', () => {
+    const { track, feed, pending, endings } = rig();
+    track.dispatchEvent(new Event('ended'));
+    expect(endings()).toBe(1);
+    feed.stop();
+    track.dispatchEvent(new Event('ended'));
+    expect(endings()).toBe(1);
+    expect(pending.size).toBe(0);
+  });
+});

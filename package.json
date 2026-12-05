@@ -3,18 +3,27 @@
   "private": true,
   "version": "0.1.0",
   "type": "module",
-  "engines": { "node": "24.x" },
+  "engines": {
+    "node": "24.x"
+  },
   "scripts": {
     "predev": "node scripts/copy-wasm.mjs",
     "dev": "vite",
     "prebuild": "node scripts/copy-wasm.mjs",
     "build": "tsc && vite build",
     "test": "vitest run",
+    "validate": "node --experimental-transform-types scripts/validate-trail.ts",
     "replay": "node --experimental-transform-types scripts/replay.ts"
   },
-  "dependencies": { "@mediapipe/tasks-vision": "1.2.3" },
+  "dependencies": {
+    "@mediapipe/tasks-vision": "1.2.3",
+    "three": "^0.187.0",
+    "ws": "^8.23.1"
+  },
   "devDependencies": {
     "@types/node": "24.19.2",
+    "@types/three": "^0.187.0",
+    "@types/ws": "^8.18.2",
     "typescript": "7.0.2",
     "vite": "8.3.8",
     "vitest": "5.1.1"

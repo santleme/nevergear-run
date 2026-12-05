@@ -1,0 +1,242 @@
+<!doctype html>
+<html lang="pt-BR">
+  <head>
+    <meta charset="UTF-8" />
+    <!-- MediaPipe reports usage metrics to Google; this keeps every request on this server. -->
+    <meta http-equiv="Content-Security-Policy" content="connect-src 'self' blob: data:" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="theme-color" content="#e8eee0" />
+    <title>Nevergear Run — Corrida na trilha</title>
+    <style>
+      :root {
+        color-scheme: light;
+        font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+        color: #18372e;
+        background: #e8eee0;
+        font-synthesis: none;
+        text-rendering: optimizeLegibility;
+        --ink: #18372e;
+        --muted: #66766a;
+        --line: #cbd6c4;
+        --deep: #1b4939;
+        --lime: #d6ee79;
+        --paper: #f9fbf5;
+      }
+      * { box-sizing: border-box; }
+      body { margin: 0; background: #e8eee0; }
+      button, select { font: inherit; }
+      button { color: inherit; }
+      a { color: inherit; text-underline-offset: 3px; }
+      .page { width: min(1440px, calc(100% - 38px)); margin: 0 auto; }
+      .topbar { display:flex; min-height:64px; align-items:center; justify-content:space-between; gap:18px; border-bottom:1px solid var(--line); color:#56685b; font:700 10px/1.2 ui-monospace, SFMono-Regular, Menlo, monospace; letter-spacing:.1em; text-transform:uppercase; }
+      .wordmark { display:flex; align-items:center; gap:10px; color:var(--deep); }
+      .mark { display:grid; width:25px; height:25px; place-items:center; background:var(--deep); color:white; font-size:14px; }
+      .top-links { display:flex; align-items:center; gap:18px; }
+      .top-links a { text-decoration:none; }
+      .top-links a:hover { text-decoration:underline; }
+      .intro { display:flex; align-items:end; justify-content:space-between; gap:24px; padding:31px 0 22px; }
+      .eyebrow { margin:0 0 9px; color:#5b8350; font:700 10px/1.3 ui-monospace, SFMono-Regular, Menlo, monospace; letter-spacing:.13em; text-transform:uppercase; }
+      h1 { margin:0; color:#173b2e; font-size:clamp(34px,4vw,54px); line-height:.97; letter-spacing:-.065em; font-weight:850; }
+      .intro-copy { max-width:620px; margin:12px 0 0; color:#5f6f62; font-size:13px; line-height:1.5; }
+      .build-tag { flex:none; padding:10px 12px; border:1px solid #b5c5a9; background:#f3f6ed; color:#4a6b44; font:700 9px/1.3 ui-monospace, SFMono-Regular, Menlo, monospace; letter-spacing:.065em; text-transform:uppercase; }
+      .layout { display:grid; grid-template-columns:minmax(0,1fr) 326px; align-items:start; gap:16px; }
+      .game-panel,.custom-panel { border:1px solid #bdcabb; background:var(--paper); box-shadow:0 14px 42px rgba(38,67,47,.06); }
+      .panel-top { display:flex; min-height:48px; align-items:center; justify-content:space-between; gap:12px; padding:0 14px; border-bottom:1px solid #dce3d8; color:#647267; font:700 9px/1.25 ui-monospace, SFMono-Regular, Menlo, monospace; letter-spacing:.08em; text-transform:uppercase; }
+      .panel-top strong { color:#28563d; }
+      .gait { display:inline-flex; align-items:center; gap:7px; color:#536c4e; }
+      .gait::before { width:7px; height:7px; border-radius:50%; background:#aab69b; content:""; }
+      .gait[data-gait="run"]::before { background:#85ad43; box-shadow:0 0 0 3px #e2efc6; }
+      .gait[data-gait="walk"]::before { background:#d39b47; }
+      .stage { position:relative; min-height:455px; aspect-ratio:16 / 9; overflow:hidden; background:#96c9d6; }
+      #trail-canvas { display:block; width:100%; height:100%; outline:none; touch-action:none; }
+      #trail-canvas:focus-visible { outline:3px solid #e66948; outline-offset:-3px; }
+      .hud { position:absolute; z-index:2; top:13px; left:13px; display:flex; gap:7px; pointer-events:none; }
+      .hud-tile { min-width:82px; padding:8px 9px 7px; border:1px solid rgba(238,245,226,.75); background:rgba(245,249,236,.88); backdrop-filter:blur(8px); }
+      .hud-label { display:block; color:#6e7d6d; font:700 8px/1.2 ui-monospace, SFMono-Regular, Menlo, monospace; letter-spacing:.07em; text-transform:uppercase; }
+      .hud-value { display:block; margin-top:4px; color:#214b37; font-size:17px; line-height:1; letter-spacing:-.04em; font-weight:800; }
+      .hud-value small { color:#6a776a; font-size:9px; letter-spacing:0; }
+      .camera-card { position:absolute; right:12px; bottom:12px; width:178px; overflow:hidden; border:1px solid rgba(245,249,236,.9); background:#17372f; box-shadow:0 7px 22px rgba(19,47,39,.22); }
+      #camera-video { display:block; width:100%; aspect-ratio:16 / 9; object-fit:cover; transform:scaleX(-1); background:#17372f; }
+      .camera-caption { padding:6px 8px; color:#e2ead8; font:700 8px/1.3 ui-monospace, SFMono-Regular, Menlo, monospace; letter-spacing:.06em; text-transform:uppercase; }
+      .stage-help { position:absolute; left:13px; bottom:13px; padding:7px 9px; background:rgba(22,54,43,.8); color:white; font:700 8px/1.3 ui-monospace, SFMono-Regular, Menlo, monospace; letter-spacing:.045em; pointer-events:none; }
+      .finish-row { display:flex; align-items:center; justify-content:space-between; gap:10px; padding:9px 13px 8px; border-top:1px solid #dce3d8; color:#68756a; font:700 8px/1.2 ui-monospace, SFMono-Regular, Menlo, monospace; letter-spacing:.07em; text-transform:uppercase; }
+      .progress-track { height:4px; background:#e3e9dc; }
+      #race-progress { width:100%; height:100%; background:#90b94e; transform:scaleX(0); transform-origin:left center; transition:transform .2s linear; }
+      .controls-row { display:flex; align-items:center; justify-content:space-between; gap:14px; padding:11px 13px; border-top:1px solid #dce3d8; }
+      .camera-actions { display:flex; align-items:center; gap:10px; min-width:0; }
+      .primary-button { min-height:39px; padding:0 14px; border:0; background:var(--deep); color:white; cursor:pointer; font:800 9px/1 ui-monospace, SFMono-Regular, Menlo, monospace; letter-spacing:.075em; text-transform:uppercase; }
+      .primary-button:hover:not(:disabled) { background:#28644a; }
+      .primary-button:disabled { opacity:.6; cursor:progress; }
+      #camera-status { max-width:270px; color:#657369; font-size:10px; line-height:1.3; }
+      .lane-controls { display:flex; align-items:center; gap:4px; }
+      .lane-controls span { margin-right:4px; color:#68756a; font:700 8px/1 ui-monospace, SFMono-Regular, Menlo, monospace; letter-spacing:.06em; text-transform:uppercase; }
+      .lane-controls button,.reset-camera { width:29px; height:29px; border:1px solid #c9d5c6; background:#f3f6ee; cursor:pointer; font-size:12px; }
+      .lane-controls button:hover,.reset-camera:hover { background:#e7eedc; }
+      .custom-panel { padding-bottom:12px; }
+      .custom-panel .panel-top { min-height:48px; }
+      .custom-content { padding:15px 15px 4px; }
+      .asset-status { margin:0 0 15px; color:#6b786c; font:700 8px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace; letter-spacing:.065em; text-transform:uppercase; }
+      fieldset { min-width:0; margin:0; padding:0; border:0; }
+      fieldset:disabled { opacity:.62; }
+      .field { display:block; margin:0 0 14px; }
+      .field-label,legend { display:block; margin:0 0 6px; color:#506254; font:700 9px/1.3 ui-monospace, SFMono-Regular, Menlo, monospace; letter-spacing:.07em; text-transform:uppercase; }
+      select { width:100%; min-height:37px; padding:0 10px; border:1px solid #c6d2c2; border-radius:0; background:#fff; color:#284333; font-size:11px; }
+      select:focus-visible,input:focus-visible,button:focus-visible,a:focus-visible { outline:3px solid #e66948; outline-offset:2px; }
+      .skin-row { display:grid; grid-template-columns:1fr 1fr; gap:6px; }
+      .skin-button { min-height:32px; border:1px solid #ced8ca; background:#fff; color:#536254; cursor:pointer; font:700 8px/1.2 ui-monospace, SFMono-Regular, Menlo, monospace; letter-spacing:.04em; text-transform:uppercase; }
+      .skin-button[aria-pressed="true"] { border-color:#3a6b48; background:#e7efdc; color:#244a36; box-shadow:inset 0 -2px #83a957; }
+      .color-row { display:flex; gap:7px; }
+      .color-button { width:28px; height:28px; padding:0; border:2px solid #fff; border-radius:50%; background:var(--swatch); box-shadow:0 0 0 1px #bdc9ba; cursor:pointer; }
+      .color-button[aria-pressed="true"] { box-shadow:0 0 0 2px #28583d; }
+      .toggle-row { display:grid; grid-template-columns:1fr 1fr; gap:8px; margin-top:2px; }
+      .toggle { display:flex; align-items:center; gap:7px; min-height:34px; padding:0 8px; border:1px solid #d0d9cd; background:white; color:#516153; font-size:9px; }
+      .toggle input { accent-color:#35754d; }
+      .form-note { margin:13px 0 0; color:#788277; font-size:9px; line-height:1.45; }
+      .source-link { display:inline-block; margin-top:10px; color:#356342; font:700 8px/1.25 ui-monospace, SFMono-Regular, Menlo, monospace; letter-spacing:.045em; text-transform:uppercase; }
+      .below-grid { display:grid; grid-template-columns:1.3fr 1fr; gap:12px; padding:14px 0 25px; }
+      .info-card { padding:12px 14px; border-left:3px solid #9fbd5f; background:#dfe8d5; color:#5d6b5e; font-size:10px; line-height:1.5; }
+      .info-card strong { color:#244e38; }
+      [hidden] { display:none!important; }
+      .summary { position:absolute; z-index:3; top:50%; left:13px; width:min(360px, calc(100% - 26px)); max-height:calc(100% - 26px); overflow:auto; transform:translateY(-50%); padding:15px 17px; background:rgba(249,251,245,.95); border:1px solid #bdcabb; }
+      .summary h2 { margin:0 0 8px; font-size:20px; }
+      .summary h3 { margin:12px 0 5px; color:#5b8350; font:700 9px/1.3 ui-monospace, SFMono-Regular, Menlo, monospace; letter-spacing:.1em; text-transform:uppercase; }
+      .summary dl { display:grid; grid-template-columns:1fr auto; gap:3px 12px; margin:0; font-size:12px; }
+      .summary dd { margin:0; font-weight:800; text-align:right; }
+      .seal { display:inline-block; margin:12px 0 0; padding:7px 9px; background:var(--deep); color:white; font:800 10px/1.2 ui-monospace, SFMono-Regular, Menlo, monospace; letter-spacing:.05em; text-transform:uppercase; }
+      .summary p { margin:9px 0; color:#657369; font-size:10px; line-height:1.4; }
+      .report { position:absolute; z-index:4; left:13px; right:13px; top:70px; margin:0; padding:10px; overflow:auto; background:rgba(16,34,27,.9); color:#e2ead8; font:10px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; white-space:pre-wrap; }
+      .room { display:flex; flex-wrap:wrap; align-items:center; gap:8px; padding:11px 13px; border-top:1px solid #dce3d8; color:#657369; font-size:10px; }
+      .room input { width:62px; min-height:30px; border:1px solid #c6d2c2; padding:0 6px; }
+      footer { display:flex; justify-content:space-between; gap:16px; padding:12px 0 22px; border-top:1px solid var(--line); color:#718073; font:700 8px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace; letter-spacing:.06em; text-transform:uppercase; }
+      .sr-only { position:absolute; width:1px; height:1px; padding:0; margin:-1px; overflow:hidden; clip:rect(0,0,0,0); white-space:nowrap; border:0; }
+      @media(max-width:1000px) {
+        .layout { grid-template-columns:minmax(0,1fr) 290px; gap:10px; }
+        .stage { min-height:400px; aspect-ratio:4 / 3; }
+      }
+      @media(max-width:760px) {
+        .page { width:calc(100% - 22px); }
+        .topbar { min-height:55px; font-size:8px; }
+        .top-links { gap:9px; }
+        .intro { align-items:start; padding:25px 0 16px; }
+        .build-tag { display:none; }
+        .layout { grid-template-columns:1fr; }
+        .stage { min-height:390px; aspect-ratio:1 / 1; }
+        .custom-panel { order:2; }
+        .controls-row { align-items:start; flex-direction:column; }
+        .lane-controls { align-self:flex-end; }
+        .below-grid { grid-template-columns:1fr; gap:7px; }
+      }
+      @media(max-width:430px) {
+        h1 { font-size:36px; }
+        .intro-copy { font-size:12px; }
+        .stage { min-height:345px; }
+        .hud { top:8px; left:8px; gap:4px; }
+        .hud-tile { min-width:66px; padding:7px 7px 6px; }
+        .hud-value { font-size:15px; }
+        .camera-card { right:8px; bottom:8px; width:130px; }
+        .stage-help { left:8px; bottom:8px; max-width:140px; font-size:7px; }
+        .camera-actions { align-items:flex-start; flex-direction:column; }
+        #camera-status { max-width:260px; }
+        footer { font-size:7px; }
+      }
+      @media(prefers-reduced-motion:reduce) {
+        *,*::before,*::after { scroll-behavior:auto!important; animation-duration:.01ms!important; animation-iteration-count:1!important; transition-duration:.01ms!important; }
+      }
+    </style>
+  </head>
+  <body>
+    <div class="page">
+      <header class="topbar">
+        <div class="wordmark"><span class="mark">N</span><span>Nevergear / Run</span></div>
+        <nav class="top-links" aria-label="Navegação"><a href="/">Detector</a><a href="/showcase.html">Comparar assets</a></nav>
+      </header>
+
+      <main>
+        <section class="intro" aria-labelledby="page-title">
+          <div>
+            <p class="eyebrow">Corrida no lugar · trilha 3D · MediaPipe local</p>
+            <h1 id="page-title">Corra no lugar.<br />Avance na trilha.</h1>
+            <p class="intro-copy">A câmera mede seu ritmo; o jogo controla o deslocamento e mistura as animações pela velocidade. Levante os dois braços para dançar.</p>
+          </div>
+          <div class="build-tag">Quaternius Standard · CC0 · Three.js</div>
+        </section>
+
+        <section class="layout" aria-label="Jogo e personalização do corredor">
+          <div class="game-panel">
+            <div class="panel-top"><strong>Ilha da trilha · volta de 1,3 km · <span id="zone-output">Largada · Praça</span></strong><span id="gait-status" class="gait" data-gait="still" aria-live="polite">CÂMERA DESLIGADA</span></div>
+            <div class="stage">
+              <canvas id="trail-canvas" aria-label="Cena 3D da corrida em terceira pessoa" tabindex="0"></canvas>
+              <div class="hud" aria-label="Dados da corrida">
+                <div class="hud-tile"><span class="hud-label">Distância</span><span class="hud-value"><span id="distance-output">0</span><small> m</small></span></div>
+                <div class="hud-tile"><span class="hud-label">Ritmo</span><span class="hud-value"><span id="cadence-output">0</span><small> spm</small></span></div>
+                <div class="hud-tile"><span class="hud-label">Velocidade</span><span class="hud-value"><span id="speed-output">0,0</span><small> m/s</small></span></div>
+                <div class="hud-tile"><span class="hud-label">Colocação</span><span id="place-output" class="hud-value">1º / 1</span></div>
+              </div>
+              <div class="camera-card"><video id="camera-video" playsinline muted aria-label="Prévia espelhada da câmera"></video><div class="camera-caption">Prévia local · câmera</div></div>
+              <div class="stage-help">ESPAÇO · PRÉVIA &nbsp; ←/→ · FAIXA</div>
+              <pre id="report-output" class="report" hidden></pre>
+              <section id="summary" class="summary" aria-label="Resumo da corrida" hidden>
+                <h2>Resumo da corrida</h2>
+                <h3>Medido</h3><dl id="summary-measured"></dl>
+                <h3>Estimado</h3><dl id="summary-estimated"></dl>
+                <span class="seal">0 bytes de vídeo enviados para a nuvem</span>
+                <p id="summary-note"></p>
+                <button id="restart-button" class="primary-button" type="button">Nova corrida</button>
+              </section>
+            </div>
+            <div class="finish-row"><span id="finish-status">0% DA PROVA</span><button id="end-button" class="primary-button" type="button" disabled>Encerrar corrida</button></div>
+            <div class="progress-track" aria-label="Progresso da prova"><div id="race-progress"></div></div>
+            <div class="room"><button id="join-button" class="primary-button" type="button" disabled>Entrar na sala</button><button id="mic-button" class="primary-button" type="button" disabled>Ligar microfone</button><span id="net-status" role="status">Fora da sala</span><label>Peso (kg) <input id="weight-input" type="number" min="30" max="250" value="70" /></label></div>
+            <div class="controls-row">
+              <div class="camera-actions"><button id="camera-button" class="primary-button" type="button" disabled>Ligar câmera</button><span id="camera-status" role="status" aria-live="polite">Carregando…</span></div>
+              <div class="lane-controls" role="group" aria-label="Mudar de faixa"><span>Faixa</span><button type="button" data-lane="-1" aria-label="Mover para a esquerda">←</button><button type="button" data-lane="0" aria-label="Voltar ao centro">·</button><button type="button" data-lane="1" aria-label="Mover para a direita">→</button></div>
+            </div>
+          </div>
+
+          <aside class="custom-panel" aria-label="Personalização do avatar">
+            <div class="panel-top"><strong>Seu corredor</strong><span>Standard grátis</span></div>
+            <div class="custom-content">
+              <p id="asset-status" class="asset-status" role="status" aria-live="polite">Preparando modelos…</p>
+              <fieldset id="appearance-form" disabled>
+                <label class="field"><span class="field-label">Corpo base</span><select id="body-choice"><option value="male">Superhero · masculino</option><option value="female">Superhero · feminino</option></select></label>
+                <div class="field">
+                  <span class="field-label">Tom de pele</span>
+                  <div class="skin-row" role="group" aria-label="Tom de pele">
+                    <button type="button" class="skin-button" data-skin="dark" aria-pressed="true">Escuro</button>
+                    <button type="button" class="skin-button" data-skin="light" aria-pressed="false">Claro</button>
+                  </div>
+                  <select id="skin-choice" class="sr-only" aria-hidden="true" tabindex="-1"><option value="dark">Escuro</option><option value="light">Claro</option></select>
+                </div>
+                <label class="field"><span class="field-label">Cabelo · Standard gratuito</span><select id="hair-choice"></select></label>
+                <div class="field">
+                  <span class="field-label">Cor do cabelo</span>
+                  <div class="color-row" role="group" aria-label="Cor do cabelo">
+                    <button type="button" class="color-button" data-hair-color="natural" aria-label="Cor natural" aria-pressed="true"></button>
+                    <button type="button" class="color-button" data-hair-color="copper" aria-label="Cobre" aria-pressed="false"></button>
+                    <button type="button" class="color-button" data-hair-color="teal" aria-label="Turquesa" aria-pressed="false"></button>
+                    <button type="button" class="color-button" data-hair-color="violet" aria-label="Lilás" aria-pressed="false"></button>
+                  </div>
+                </div>
+                <div class="toggle-row">
+                  <label class="toggle"><input id="glasses-toggle" type="checkbox" /> Óculos</label>
+                  <label class="toggle"><input id="beard-toggle" type="checkbox" /> Barba</label>
+                </div>
+              </fieldset>
+              <p class="form-note">Os óculos são uma peça geométrica feita no jogo. Cabelos, barba, corpos e clips vêm do ZIP Standard gratuito.</p>
+              <a class="source-link" href="https://quaternius.com/packs/universalbasecharacters.html" target="_blank" rel="noreferrer">Origem dos personagens ↗</a><br />
+              <a class="source-link" href="https://quaternius.itch.io/universal-animation-library" target="_blank" rel="noreferrer">Origem das animações ↗</a>
+            </div>
+          </aside>
+        </section>
+
+        <section class="below-grid" aria-label="Controles e dados">
+          <div class="info-card"><strong>Como jogar:</strong> fique de corpo inteiro no enquadramento e corra no lugar. A detecção controla ritmo e velocidade; ←/→ ou os botões movem seu corredor entre as faixas.</div>
+          <div class="info-card"><strong>Prévia sem câmera:</strong> segure Espaço para ver a corrida animada. Seu vídeo e os pontos do corpo são processados localmente no navegador. Na sala, os outros recebem sua posição, seu avatar e, se ligar, sua voz.</div>
+        </section>
+      </main>
+
+      <footer><span>Nevergear Run · protótipo de corrida 3D</span><span>2 corpos · 5 cabelos + barba · 5 clips Standard</span></footer>
+    </div>
+    <script type="module" src="/src/game.ts"></script>
+  </body>
+</html>

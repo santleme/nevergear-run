@@ -16,6 +16,13 @@ export interface TrailOptions {
   spectators?: readonly number[];
   /** Largest speed change used to keep rivals near the player; 0 turns it off. */
   catchUp?: number;
+  /** How far behind the player an ambient runner is recycled. */
+  windowBehind?: number;
+  /** Where ahead of the player a recycled runner comes back, in metres. */
+  respawnAhead?: readonly [number, number];
+  /** Lane of the oncoming runners, and how much further out they go for the player. */
+  oncomingLane?: number;
+  makeWay?: number;
 }
 
 export const WINDOW_BEHIND = 30;
@@ -85,6 +92,9 @@ export class TrailWorld {
   private player: PlayerState = { distance: 0, lane: 0, speed: 0 };
   private sample: PlayerState = { distance: 0, lane: 0, speed: 0 };
   private playerFinishS?: number;
+  private readonly behind: number;
+  private readonly respawnAhead?: readonly [number, number];
+  private readonly makeWay: number;
 
   constructor(options: TrailOptions) {
     this.course = options.course;
@@ -92,6 +102,9 @@ export class TrailWorld {
     this.referenceSpeed = options.referenceSpeed ?? 3;
     this.catchUp = options.catchUp ?? 0.06;
     this.random = seeded(options.seed ?? 1);
+    this.behind = options.windowBehind ?? WINDOW_BEHIND;
+    this.respawnAhead = options.respawnAhead;
+    this.makeWay = options.makeWay ?? MAKE_WAY_M;
     (options.rivals ?? RIVALS).forEach((profile, i) => {
       // A starting grid: two abreast, just around the player.
       const runner = this.create(`rival-${i}`, 'rival', 1.5 - Math.floor(i / 2) * 1.5, i % 2 ? 1.2 : -1.2);
@@ -103,7 +116,7 @@ export class TrailWorld {
       runner.speed = runner.effort = this.pace('jogger');
     }
     for (let i = 0; i < (options.oncoming ?? ONCOMING); i += 1) {
-      const lane = (i % 2 ? 1 : -1) * ONCOMING_LANE;
+      const lane = (i % 2 ? 1 : -1) * (options.oncomingLane ?? ONCOMING_LANE);
       const runner = this.create(`oncoming-${i}`, 'oncoming', this.between(40, this.ahead()), lane);
       runner.speed = runner.effort = this.pace('oncoming');
     }
@@ -324,7 +337,7 @@ export class TrailWorld {
   private steerOncoming(runner: Runner, dt: number): void {
     const ahead = lapDelta(this.player.distance, runner.distance, this.course.length);
     const inTheWay = ahead > -NEAR_M && ahead < ONCOMING_NOTICE_M && Math.abs(runner.home - this.player.lane) < BODY_M;
-    const target = runner.home + (inTheWay ? Math.sign(runner.home) * MAKE_WAY_M : 0);
+    const target = runner.home + (inTheWay ? Math.sign(runner.home) * this.makeWay : 0);
     runner.lane = approach(runner.lane, target, dt, 0.35);
   }
 
@@ -354,10 +367,10 @@ export class TrailWorld {
   private recycle(runner: Runner): void {
     const relative = runner.distance - this.player.distance;
     const ahead = this.ahead();
-    if (relative >= -WINDOW_BEHIND && relative <= ahead) return;
+    if (relative >= -this.behind && relative <= ahead) return;
     const role = runner.role === 'oncoming' ? 'oncoming' : 'jogger';
     // Left behind: back in at the far end. Ran off ahead: back in behind the camera.
-    const next = relative < 0 ? this.between(ahead * 0.6, ahead) : -WINDOW_BEHIND;
+    const next = relative < 0 ? this.comeback(ahead) : -this.behind;
     runner.distance = this.player.distance + next;
     runner.speed = runner.effort = this.pace(role);
     if (role === 'jogger') runner.home = this.between(-HALF_WIDTH, HALF_WIDTH);
@@ -365,9 +378,21 @@ export class TrailWorld {
     runner.generation += 1;
   }
 
+  /** A spot ahead for a recycled runner, preferably one the player cannot see yet. */
+  private comeback(ahead: number): number {
+    const [min, max] = this.respawnAhead ?? [ahead * 0.6, ahead];
+    let spot = this.between(min, max);
+    for (let i = 0; i < 4 && this.course.hiddenFrom; i += 1) {
+      const from = wrap(this.player.distance, this.course.length);
+      if (this.course.hiddenFrom(from, wrap(this.player.distance + spot, this.course.length))) break;
+      spot = this.between(min, max);
+    }
+    return spot;
+  }
+
   /** On a short lap the window shrinks, so nobody appears on top of the player from behind. */
   private ahead(): number {
-    return Math.min(WINDOW_AHEAD, this.course.length - WINDOW_BEHIND);
+    return Math.min(WINDOW_AHEAD, this.course.length - this.behind);
   }
 
   private pace(role: 'jogger' | 'oncoming'): number {

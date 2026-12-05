@@ -6,6 +6,8 @@ export interface Course {
   gradeAt(s: number): number;
   /** Single track: runners cannot simply pass each other here. */
   narrowAt(s: number): boolean;
+  /** Whether a runner at lap position `to` is out of sight from `from`, so it can appear there. */
+  hiddenFrom?(from: number, to: number): boolean;
 }
 
 /** `distance` is total metres run, never wrapped; `lane` is metres right of the trail centre. */

@@ -1,8 +1,9 @@
-import { FilesetResolver, PoseLandmarker } from '@mediapipe/tasks-vision';
+import type { PoseLandmarker } from '@mediapipe/tasks-vision';
 import { framingAdvice, HeadWarning, type FramingAdvice } from './detector/framing.ts';
 import type { PoseSnapshot } from './detector/types.ts';
 import { RunPipeline } from './pipeline.ts';
 import { Recorder } from './recorder.ts';
+import { createPoseLandmarker } from './vision/createLandmarker.ts';
 
 const element = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
 const video = element<HTMLVideoElement>('video');
@@ -19,12 +20,6 @@ const ADVICE: Record<FramingAdvice, string> = {
   'too-far': 'Chegue mais perto',
   'off-center': 'Vá para o meio da imagem',
 };
-// ?model=lite trades accuracy for speed on slow machines.
-const MODEL =
-  new URLSearchParams(location.search).get('model') === 'lite'
-    ? 'pose_landmarker_lite.59929e1d.task'
-    : 'pose_landmarker_full.5134a3aa.task';
-
 const pipeline = new RunPipeline();
 const head = new HeadWarning();
 let recording: Recorder | undefined;
@@ -50,20 +45,6 @@ function offer(file: Blob | undefined): void {
 addEventListener('beforeunload', (event) => {
   if (recording || parts > 0) event.preventDefault();
 });
-
-async function createLandmarker(): Promise<PoseLandmarker> {
-  const vision = await FilesetResolver.forVisionTasks('/mediapipe/wasm');
-  const create = (delegate: 'GPU' | 'CPU') =>
-    PoseLandmarker.createFromOptions(vision, {
-      baseOptions: { modelAssetPath: `/mediapipe/models/${MODEL}`, delegate },
-      runningMode: 'VIDEO',
-      numPoses: 1,
-      minPoseDetectionConfidence: 0.5,
-      minPosePresenceConfidence: 0.38,
-      minTrackingConfidence: 0.38,
-    });
-  return create('GPU').catch(() => create('CPU'));
-}
 
 function draw(snapshot: PoseSnapshot): void {
   const context = overlay.getContext('2d')!;
@@ -140,7 +121,7 @@ start.addEventListener('click', async () => {
     });
     video.srcObject = stream;
     await video.play();
-    watch(await createLandmarker());
+    watch(await createPoseLandmarker());
     start.textContent = 'Câmera ligada';
     record.disabled = false;
   } catch (error) {

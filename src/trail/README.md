@@ -9,6 +9,8 @@ const events = world.update(dt, { distance, lane, speed }); // a cada quadro
 for (const npc of world.npcs) place(curve.getPointAt(npc.s / course.length), npc.lane);
 ```
 
+O mapa do jogo está em `map.ts` e usa um grupo de 8 (2 rivais, 2 no mesmo sentido, 4 na contramão).
+
 Por padrão são 65 NPCs: 15 rivais, 16 corredores no mesmo sentido, 10 na contramão e 24 na
 torcida. Tudo é ajustável em `TrailOptions`.
 
