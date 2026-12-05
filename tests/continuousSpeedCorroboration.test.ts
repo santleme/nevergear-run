@@ -190,4 +190,68 @@ describe('ContinuousSpeedEstimator torso corroboration', () => {
     }
     expect(maxGap).toBeLessThan(0.1);
   });
+
+  it('corroborates low-bounce running in RunPipeline when alternating knees match shoulder cadence', () => {
+    const pipeline = new RunPipeline();
+    const frequencyHz = 2.5; // 150 steps/min (800 ms full L-R knee cycle)
+    const speeds: number[] = [];
+    let finalGait = 'still';
+    for (let ms = 0; ms <= 5000; ms += 33) {
+      const t = ms / 1000;
+      const bounce = 0.012 * Math.sin(2 * Math.PI * frequencyHz * t);
+      const lift = 0.12 * Math.sin(Math.PI * frequencyHz * t);
+      const base = pose(ms, { kneeLeft: Math.max(0, lift), kneeRight: Math.max(0, -lift) });
+      const landmarks = base.landmarks.map((point, index) => {
+        if (index === 11 || index === 12) return { ...point, y: point.y + bounce };
+        if (index === 0) return { ...point, y: point.y + bounce * 0.4 };
+        if (index === 23 || index === 24) return { ...point, y: point.y + bounce * 0.33 };
+        return point;
+      });
+      const result = pipeline.update({ ...base, landmarks });
+      finalGait = result.locomotion.gait;
+      if (ms >= 3000) speeds.push(result.continuous.smoothedSpeedMps);
+    }
+    expect(finalGait).toBe('run');
+    expect(Math.min(...speeds)).toBeGreaterThan(3.5);
+  });
+
+  it('rejects arm-only shoulder hoisting when alternating knee cadence does not match', () => {
+    const pipeline = new RunPipeline();
+    let maxSmoothed = 0;
+    for (let ms = 0; ms <= 5000; ms += 33) {
+      const t = ms / 1000;
+      // Shoulders hoisted at 3.5 Hz (210 spm) while knees alternate slowly at 2.0 Hz (120 spm).
+      const shoulderHoist = 0.008 * Math.sin(2 * Math.PI * 3.5 * t);
+      const lift = 0.12 * Math.sin(Math.PI * 2.0 * t);
+      const base = pose(ms, { kneeLeft: Math.max(0, lift), kneeRight: Math.max(0, -lift) });
+      const landmarks = base.landmarks.map((point, index) => {
+        if (index === 11 || index === 12) return { ...point, y: point.y + shoulderHoist };
+        if (index === 0) return { ...point, y: point.y + shoulderHoist * 0.25 };
+        if (index === 23 || index === 24) return { ...point, y: point.y + shoulderHoist * 0.2 };
+        return point;
+      });
+      const { continuous } = pipeline.update({ ...base, landmarks });
+      maxSmoothed = Math.max(maxSmoothed, continuous.smoothedSpeedMps);
+    }
+    expect(maxSmoothed).toBeLessThan(0.05);
+  });
+
+  it('rejects arm-only shoulder hoisting in full-body view when knees stay still', () => {
+    const pipeline = new RunPipeline();
+    let maxSmoothed = 0;
+    for (let ms = 0; ms <= 5000; ms += 33) {
+      const t = ms / 1000;
+      const shoulderHoist = 0.008 * Math.sin(2 * Math.PI * 2.5 * t);
+      const base = pose(ms);
+      const landmarks = base.landmarks.map((point, index) => {
+        if (index === 11 || index === 12) return { ...point, y: point.y + shoulderHoist };
+        if (index === 0) return { ...point, y: point.y + shoulderHoist * 0.3 };
+        if (index === 23 || index === 24) return { ...point, y: point.y + shoulderHoist * 0.2 };
+        return point;
+      });
+      const { continuous } = pipeline.update({ ...base, landmarks });
+      maxSmoothed = Math.max(maxSmoothed, continuous.smoothedSpeedMps);
+    }
+    expect(maxSmoothed).toBeLessThan(0.05);
+  });
 });

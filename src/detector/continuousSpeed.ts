@@ -70,6 +70,16 @@ const SHOULDER_BALANCE_FULL = 0.5;
 const MIN_STRIDE_FIT_SAMPLES = 6;
 const MIN_STRIDE_WINDOW_MS = 800;
 const MIN_STRIDE_PIVOT_RATIO = 0.01;
+/** Alternating-knee corroboration thresholds aligned with CadenceTracker. */
+const KNEE_WINDOW_MS = 1600;
+const KNEE_RECENT_MS = 450;
+const KNEE_DROPOUT_MS = 350;
+const KNEE_MIN_SPREAD_SW = 0.1;
+const KNEE_QUIET_SPREAD_SW = 0.04;
+const KNEE_MIN_CYCLE_MS = MIN_PERIOD_MS * 2;
+const KNEE_MAX_CYCLE_MS = 1000;
+/** Maximum relative step-frequency gap between alternating knees and shoulder bounce. */
+const KNEE_CADENCE_TOLERANCE = 0.18;
 
 interface HarmonicFit {
   cos: number;
@@ -381,6 +391,7 @@ export class ContinuousSpeedEstimator {
   private tiltHistory: TimedValue[] = [];
   private headHistory: TimedValue[] = [];
   private hipHistory: TimedValue[] = [];
+  private kneeHistory: TimedValue[] = [];
   private verticalVelocityHistory: TimedValue[] = [];
   private armHistory: TimedValue[] = [];
   private verticalBaseline?: number;
@@ -472,6 +483,7 @@ export class ContinuousSpeedEstimator {
     this.tiltHistory = this.tiltHistory.filter((entry) => entry.t < startMs);
     this.headHistory = this.headHistory.filter((entry) => entry.t < startMs);
     this.hipHistory = this.hipHistory.filter((entry) => entry.t < startMs);
+    this.kneeHistory = this.kneeHistory.filter((entry) => entry.t < startMs);
     this.verticalVelocityHistory = this.verticalVelocityHistory.filter((entry) => entry.t < startMs);
     this.armHistory = this.armHistory.filter((entry) => entry.t < startMs);
     const tail = this.verticalHistory[this.verticalHistory.length - 1];
@@ -510,6 +522,9 @@ export class ContinuousSpeedEstimator {
       if (this.hipBaseline === undefined) this.hipBaseline = sample.shoulders.hips;
       else if (follow > 0) this.hipBaseline += (sample.shoulders.hips - this.hipBaseline) * follow;
     }
+    if (Number.isFinite(sample.shoulders.kneeDelta)) {
+      this.kneeHistory.push({ t: nowMs, value: sample.shoulders.kneeDelta / width });
+    }
 
     const arm =
       Number.isFinite(sample.shoulders.leftWrist) && Number.isFinite(sample.shoulders.rightWrist)
@@ -524,6 +539,7 @@ export class ContinuousSpeedEstimator {
     trim(this.tiltHistory, nowMs, HISTORY_MS);
     trim(this.headHistory, nowMs, HISTORY_MS);
     trim(this.hipHistory, nowMs, HISTORY_MS);
+    trim(this.kneeHistory, nowMs, KNEE_WINDOW_MS);
     trim(this.verticalVelocityHistory, nowMs, VELOCITY_WINDOW_MS);
     trim(this.armHistory, nowMs, HISTORY_MS);
 
@@ -599,8 +615,8 @@ export class ContinuousSpeedEstimator {
 
   /**
    * Separates whole-torso bounce from standing arm swings that hoist the shoulders under a steady
-   * head or hips. When neither auxiliary landmark is visible, falls back to left/right shoulder
-   * symmetry so single-arm waving does not read as bounce.
+   * head or hips. Accepts compatible alternating-knee running when head and hips stay quiet, and
+   * falls back to left/right shoulder symmetry when neither auxiliary landmark is visible.
    */
   private corroborateBounce(
     shoulderFit: HarmonicFit,
@@ -617,8 +633,10 @@ export class ContinuousSpeedEstimator {
         headFit ? inPhaseProjection(headFit, shoulderFit) : 0,
         hipFit ? inPhaseProjection(hipFit, shoulderFit) : 0,
       );
+      if (best >= CORROBORATION_GATE_FULL || this.hasMatchingKnees(nowMs, frequencyHz)) return 1;
       return smoothstep(CORROBORATION_GATE_START, CORROBORATION_GATE_FULL, best);
     }
+    if (this.hasMatchingKnees(nowMs, frequencyHz)) return 1;
     const separated = fitStepWithoutStride(this.verticalHistory, this.tiltHistory, nowMs, frequencyHz);
     const fallbackTilt = separated
       ? undefined
@@ -637,11 +655,32 @@ export class ContinuousSpeedEstimator {
     return smoothstep(SHOULDER_BALANCE_START, SHOULDER_BALANCE_FULL, Math.min(leftProj, rightProj) / maxProj);
   }
 
+  private hasMatchingKnees(nowMs: number, frequencyHz: number): boolean {
+    if (frequencyHz <= 0 || this.kneeHistory.length < MIN_HARMONIC_SAMPLES) return false;
+    const latest = this.kneeHistory[this.kneeHistory.length - 1]!;
+    if (nowMs - latest.t > KNEE_DROPOUT_MS) return false;
+    if (rms(this.kneeHistory, nowMs, 1000, true) < KNEE_MIN_SPREAD_SW) return false;
+    if (rms(this.kneeHistory, nowMs, KNEE_RECENT_MS, true) < KNEE_QUIET_SPREAD_SW) return false;
+    const period = analyzePeriodicity(this.kneeHistory, KNEE_MIN_CYCLE_MS, KNEE_MAX_CYCLE_MS, {
+      windowMs: KNEE_WINDOW_MS,
+      minSpanMs: 950,
+      maxGapMs: KNEE_DROPOUT_MS,
+      maxLagMs: 1100,
+      minTrough: -0.35,
+      minR1: 0.55,
+      checkStationarity: false,
+    });
+    if (!period.periodic || period.periodMs <= 0) return false;
+    const kneeStepHz = 2000 / period.periodMs;
+    return Math.abs(kneeStepHz - frequencyHz) / frequencyHz <= KNEE_CADENCE_TOLERANCE;
+  }
+
   reset(): void {
     this.verticalHistory = [];
     this.tiltHistory = [];
     this.headHistory = [];
     this.hipHistory = [];
+    this.kneeHistory = [];
     this.verticalVelocityHistory = [];
     this.armHistory = [];
     this.verticalBaseline = undefined;
