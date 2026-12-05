@@ -171,6 +171,50 @@ describe('continuous speed in the run pipeline', () => {
     }
   });
 
+  it('keeps measuring a strong-harmonic sprint across irregular sparse frame intervals', () => {
+    const steps = [60, 66, 66, 100, 100];
+    const hz = 3.408;
+    for (const [initPhase, relPhase] of [
+      [0, 0],
+      [Math.PI / 4, Math.PI / 2],
+    ]) {
+      const pipeline = new RunPipeline();
+      let t = 0;
+      let frame = 0;
+      let minSpeed = Infinity;
+      while (t <= 30000) {
+        const angle = 2 * Math.PI * hz * (t / 1000) + initPhase;
+        // On irregular timestamps the two harmonics are non-orthogonal: single-sine projection can
+        // cancel below 0.40 R2 even when the joint two-harmonic fit exceeds 0.99 R2.
+        const bounce = 0.006 * (Math.sin(angle) + 0.97 * Math.sin(2 * angle + relPhase));
+        const { continuous } = pipeline.update(poseWithHipBounce(t, bounce));
+        if (t >= 3000) {
+          minSpeed = Math.min(minSpeed, continuous.smoothedSpeedMps);
+          expect(Math.abs(continuous.cadenceSpm - hz * 60)).toBeLessThan(3);
+        }
+        t += steps[frame % steps.length]!;
+        frame += 1;
+      }
+      expect(minSpeed).toBeGreaterThan(3);
+    }
+  });
+
+  it.each([0.25, 0.3, 0.35])(
+    'keeps 180 spm steady with a %f second harmonic near the single-sine threshold',
+    (harmonicRatio) => {
+      const pipeline = new RunPipeline();
+      for (let t = 0; t <= 15000; t += 63) {
+        const angle = 2 * Math.PI * 3 * (t / 1000) + Math.PI / 4;
+        const bounce = 0.006 * (Math.sin(angle) + harmonicRatio * Math.sin(2 * angle));
+        const { continuous } = pipeline.update(poseWithHipBounce(t, bounce));
+        if (t >= 3000) {
+          expect(Math.abs(continuous.cadenceSpm - 180)).toBeLessThan(2);
+          expect(continuous.smoothedSpeedMps).toBeGreaterThan(3);
+        }
+      }
+    },
+  );
+
   it('does not read aperiodic wobble at 10 fps as sprinting', () => {
     for (let seed = 1; seed <= 20; seed += 1) {
       const pipeline = new RunPipeline();

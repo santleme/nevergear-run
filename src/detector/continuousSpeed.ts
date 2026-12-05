@@ -111,8 +111,6 @@ const MIN_SPRINT_HZ = 3;
 const MAX_CYCLES_PER_FRAME = 0.47;
 const SPRINT_COARSE_STEP_HZ = 0.1;
 const SPRINT_COARSE_MIN_R2 = 0.55;
-/** When a resolvable 2nd harmonic may hold up to half the energy, the fundamental lobe alone can sit near 0.5 R2. */
-const SPRINT_HARMONIC_COARSE_MIN_R2 = 0.4;
 const SPRINT_SEARCH_STEP_HZ = 0.02;
 const MIN_SPRINT_FIT_R2 = 0.9;
 /** Fundamental share of fitted wave energy: a pure 2f oscillation must not lock as f/2. */
@@ -574,43 +572,10 @@ function twoHarmonicError(
 }
 
 /**
- * Asymmetric contact/flight bounce repeats every step without being a pure sinusoid. Accepts a
- * resolvable 2nd harmonic only when the fundamental still leads, adjusted R2 clears the same 0.9
- * bar despite two extra parameters, and each half predicts the other out of sample.
- */
-function twoHarmonicSprintR2(entries: readonly TimedValue[], frequencyHz: number): number {
-  const n = entries.length;
-  if (n < 15) return 0;
-  const originMs = (entries[0]!.t + entries[n - 1]!.t) / 2;
-  const omega = (2 * Math.PI * frequencyHz) / 1000;
-  const full = fitTwoHarmonics(entries, 0, n, omega, originMs);
-  if (!full) return 0;
-  const fundamental = full[1]! ** 2 + full[2]! ** 2;
-  const wave = fundamental + full[3]! ** 2 + full[4]! ** 2;
-  if (wave <= 1e-18 || fundamental / wave < SPRINT_MIN_FUNDAMENTAL_SHARE) return 0;
-  const { ssRes, ssTot } = twoHarmonicError(entries, 0, n, omega, originMs, full);
-  if (ssTot <= 1e-12) return 0;
-  const adjustedR2 = 1 - (ssRes / ssTot) * ((n - 1) / (n - 5));
-  if (adjustedR2 < MIN_SPRINT_FIT_R2) return 0;
-
-  let split = 0;
-  while (split < n - 1 && entries[split]!.t <= originMs) split += 1;
-  const first = fitTwoHarmonics(entries, 0, split, omega, originMs);
-  const second = fitTwoHarmonics(entries, split, n, omega, originMs);
-  if (!first || !second) return 0;
-  const forward = twoHarmonicError(entries, split, n, omega, originMs, first);
-  const backward = twoHarmonicError(entries, 0, split, omega, originMs, second);
-  const crossR2 = Math.min(
-    forward.ssTot > 1e-12 ? 1 - forward.ssRes / forward.ssTot : 0,
-    backward.ssTot > 1e-12 ? 1 - backward.ssRes / backward.ssTot : 0,
-  );
-  return crossR2 >= SPRINT_MIN_CROSS_HALF_R2 ? adjustedR2 : 0;
-}
-
-/**
  * A sprint on a slow camera, fitted to the observed timestamps: a periodic waveform — a sinusoid,
  * plus its second harmonic when the frame rate resolves it — has to explain the whole history, so
- * every cycle in it repeats. Silent on faster cameras.
+ * every cycle in it repeats. Both models compete on adjusted R2 so neither extra parameters nor a
+ * model switch mid-scan can shift the winning cadence. Silent on faster cameras.
  */
 function sparseSprint(entries: readonly TimedValue[]): { frequencyHz: number; r2: number } | undefined {
   if (entries.length < MIN_SPRINT_SAMPLES) return undefined;
@@ -629,29 +594,81 @@ function sparseSprint(entries: readonly TimedValue[]): { frequencyHz: number; r2
   const maxHz = Math.min(1000 / MIN_PERIOD_MS, aliasMaxHz);
   if (maxHz < MIN_SPRINT_HZ) return undefined;
 
+  const n = entries.length;
+  const originMs = (entries[0]!.t + entries[n - 1]!.t) / 2;
+  let split = 0;
+  while (split < n - 1 && entries[split]!.t <= originMs) split += 1;
+  const singleDofScale = n > 3 ? (n - 1) / (n - 3) : 1;
+  const twoDofScale = n > 5 ? (n - 1) / (n - 5) : 1;
+
+  const twoHarmonicProbe = (hz: number) => {
+    if (n < 15) return undefined;
+    const omega = (2 * Math.PI * hz) / 1000;
+    const beta = fitTwoHarmonics(entries, 0, n, omega, originMs);
+    if (!beta) return undefined;
+    const { ssRes, ssTot } = twoHarmonicError(entries, 0, n, omega, originMs, beta);
+    if (ssTot <= 1e-12) return undefined;
+    const fundamental = beta[1]! ** 2 + beta[2]! ** 2;
+    const wave = fundamental + beta[3]! ** 2 + beta[4]! ** 2;
+    const r2 = 1 - ssRes / ssTot;
+    return {
+      omega,
+      r2,
+      adjustedR2: 1 - (1 - r2) * twoDofScale,
+      fundamentalLeads: wave > 1e-18 && fundamental / wave >= SPRINT_MIN_FUNDAMENTAL_SHARE,
+    };
+  };
+
+  /** Each half must predict the other out of sample before a 2nd harmonic counts as repetition. */
+  const repeatsAcrossHalves = (omega: number): boolean => {
+    const first = fitTwoHarmonics(entries, 0, split, omega, originMs);
+    const second = fitTwoHarmonics(entries, split, n, omega, originMs);
+    if (!first || !second) return false;
+    const forward = twoHarmonicError(entries, split, n, omega, originMs, first);
+    const backward = twoHarmonicError(entries, 0, split, omega, originMs, second);
+    const crossR2 = Math.min(
+      forward.ssTot > 1e-12 ? 1 - forward.ssRes / forward.ssTot : 0,
+      backward.ssTot > 1e-12 ? 1 - backward.ssRes / backward.ssTot : 0,
+    );
+    return crossR2 >= SPRINT_MIN_CROSS_HALF_R2;
+  };
+
   let best: { frequencyHz: number; r2: number } | undefined;
   const refine = (lowHz: number, highHz: number) => {
     const startHz = Math.max(MIN_SPRINT_HZ, lowHz);
     const endHz = Math.min(maxHz, highHz);
     for (let hz = startHz; hz <= endHz + 1e-9; hz += SPRINT_SEARCH_STEP_HZ) {
       const singleR2 = harmonicFit(entries, 0, hz)?.r2 ?? 0;
-      const r2 =
-        singleR2 >= MIN_SPRINT_FIT_R2
-          ? singleR2
-          : 2 * hz <= aliasMaxHz
-            ? twoHarmonicSprintR2(entries, hz)
-            : 0;
-      if (r2 >= MIN_SPRINT_FIT_R2 && r2 > (best?.r2 ?? 0)) best = { frequencyHz: hz, r2 };
+      const singleAdjustedR2 = 1 - (1 - singleR2) * singleDofScale;
+      let score = singleAdjustedR2 >= MIN_SPRINT_FIT_R2 ? singleAdjustedR2 : 0;
+      if (2 * hz <= aliasMaxHz) {
+        const two = twoHarmonicProbe(hz);
+        // Pay for cross-half validation only when the richer model can actually win here.
+        if (
+          two &&
+          two.fundamentalLeads &&
+          two.adjustedR2 >= MIN_SPRINT_FIT_R2 &&
+          two.adjustedR2 > Math.max(score, best?.r2 ?? 0) &&
+          repeatsAcrossHalves(two.omega)
+        ) {
+          score = two.adjustedR2;
+        }
+      }
+      if (score >= MIN_SPRINT_FIT_R2 && score > (best?.r2 ?? 0)) best = { frequencyHz: hz, r2: score };
     }
   };
 
   // Coarse scan finds candidate main lobes (width ~1/spanMs > 0.65 Hz) before fine refinement.
+  // On irregular timestamps harmonics are non-orthogonal, so screen with the richest resolvable
+  // model: the two-harmonic basis nests the single sinusoid and never projects below it.
   let refinedUntil = MIN_SPRINT_HZ - SPRINT_SEARCH_STEP_HZ;
   for (let hz = MIN_SPRINT_HZ; hz <= maxHz + 1e-9; hz += SPRINT_COARSE_STEP_HZ) {
     const probe = Math.min(hz, maxHz);
-    const r2 = harmonicFit(entries, 0, probe)?.r2 ?? 0;
-    const floor = 2 * probe <= aliasMaxHz ? SPRINT_HARMONIC_COARSE_MIN_R2 : SPRINT_COARSE_MIN_R2;
-    if (r2 >= floor) {
+    const r2 =
+      2 * probe <= aliasMaxHz
+        ? (twoHarmonicProbe(probe)?.r2 ?? 0)
+        : (harmonicFit(entries, 0, probe)?.r2 ?? 0);
+    if (r2 >= SPRINT_COARSE_MIN_R2) {
       const low = Math.max(refinedUntil + SPRINT_SEARCH_STEP_HZ, probe - SPRINT_COARSE_STEP_HZ);
       const high = Math.min(maxHz, probe + SPRINT_COARSE_STEP_HZ);
       refine(low, high);
