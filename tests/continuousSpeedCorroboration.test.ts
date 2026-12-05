@@ -254,4 +254,181 @@ describe('ContinuousSpeedEstimator torso corroboration', () => {
     }
     expect(maxSmoothed).toBeLessThan(0.05);
   });
+
+  it.each([120, 122, 126, 130])(
+    'keeps steady speed near the lower knee-corroboration cadence limit (%i spm)',
+    (spm) => {
+      const pipeline = new RunPipeline();
+      const frequencyHz = spm / 60;
+      const speeds: number[] = [];
+      for (let ms = 0; ms <= 6000; ms += 33) {
+        const result = pipeline.update(lowBounceKneePose(ms, frequencyHz));
+        if (ms >= 3000) speeds.push(result.continuous.smoothedSpeedMps);
+      }
+      expect(Math.min(...speeds)).toBeGreaterThan(3.1);
+      expect(Math.max(...speeds) - Math.min(...speeds)).toBeLessThan(0.1);
+    },
+  );
+
+  it.each([120, 126])('keeps steady low-cadence knee corroboration (%i spm) at uneven 10–18 fps', (spm) => {
+    const steps = [56, 74, 100, 88, 62];
+    const pipeline = new RunPipeline();
+    const frequencyHz = spm / 60;
+    const speeds: number[] = [];
+    let ms = 0;
+    let frame = 0;
+    while (ms <= 7000) {
+      const result = pipeline.update(lowBounceKneePose(ms, frequencyHz));
+      if (ms >= 3500) speeds.push(result.continuous.smoothedSpeedMps);
+      ms += steps[frame % steps.length]!;
+      frame += 1;
+    }
+    expect(Math.min(...speeds)).toBeGreaterThan(3.1);
+    expect(Math.max(...speeds) - Math.min(...speeds)).toBeLessThan(0.1);
+  });
+
+  it.each([
+    [126, 100],
+    [126, 180],
+    [100, 100],
+  ])('rejects incompatible or sub-band knee cadence (%i spm shoulders / %i spm knees)', (shoulderSpm, kneeSpm) => {
+    const pipeline = new RunPipeline();
+    let maxSmoothed = 0;
+    for (let ms = 0; ms <= 6000; ms += 33) {
+      const { continuous } = pipeline.update(
+        lowBounceKneePose(ms, shoulderSpm / 60, { kneeFrequencyHz: kneeSpm / 60 }),
+      );
+      maxSmoothed = Math.max(maxSmoothed, continuous.smoothedSpeedMps);
+    }
+    expect(maxSmoothed).toBeLessThan(0.05);
+  });
+
+  it.each([126, 150])(
+    'bridges continuous speed after a mid-run jump during a low-bounce %i spm knee-corroborated run',
+    (spm) => {
+      const pipeline = new RunPipeline();
+      const frequencyHz = spm / 60;
+      const jumps: number[] = [];
+      let minAfterJump = Number.POSITIVE_INFINITY;
+      let sawRunAfterJump = false;
+      for (let ms = 0; ms <= 8500; ms += 33) {
+        const airborne = ms > 5000 && ms < 5500;
+        const result = pipeline.update(
+          lowBounceKneePose(ms, frequencyHz, {
+            riseSw: airborne ? hopSw(ms, 5000) : 0,
+            bounceOn: !airborne,
+            kneeOn: !airborne,
+          }),
+        );
+        if (result.events.some((event) => event.type === 'jump')) jumps.push(ms);
+        if (jumps.length > 0) {
+          minAfterJump = Math.min(minAfterJump, result.continuous.smoothedSpeedMps);
+          if (result.locomotion.gait === 'run') sawRunAfterJump = true;
+        }
+      }
+      expect(jumps).toHaveLength(1);
+      expect(minAfterJump).toBeGreaterThan(2.5);
+      if (spm >= 150) expect(sawRunAfterJump).toBe(true);
+    },
+  );
+
+  it('brakes quickly after a jump in a knee-corroborated run when the player stops on landing', () => {
+    const pipeline = new RunPipeline();
+    const jumps: number[] = [];
+    const settled: number[] = [];
+    for (let ms = 0; ms <= 8000; ms += 33) {
+      const preJump = ms <= 5000;
+      const airborne = ms > 5000 && ms < 5500;
+      const result = pipeline.update(
+        lowBounceKneePose(ms, 2.5, {
+          riseSw: airborne ? hopSw(ms, 5000) : 0,
+          bounceOn: preJump,
+          kneeOn: preJump,
+        }),
+      );
+      if (result.events.some((event) => event.type === 'jump')) jumps.push(ms);
+      if (ms >= 6800) settled.push(result.continuous.smoothedSpeedMps);
+    }
+    expect(jumps).toHaveLength(1);
+    expect(Math.max(...settled)).toBeLessThan(0.1);
+  });
+
+  it('does not sustain the post-jump knee bridge on arm-only shoulder hoisting or follow-up hops', () => {
+    const armOnly = new RunPipeline();
+    let maxArmOnly = 0;
+    for (let ms = 0; ms <= 8000; ms += 33) {
+      const airborne = ms > 5000 && ms < 5500;
+      const result = armOnly.update(
+        lowBounceKneePose(ms, 2.5, {
+          riseSw: airborne ? hopSw(ms, 5000) : 0,
+          bounceOn: !airborne,
+          kneeOn: ms <= 5000,
+        }),
+      );
+      if (ms >= 6800) maxArmOnly = Math.max(maxArmOnly, result.continuous.smoothedSpeedMps);
+    }
+    expect(maxArmOnly).toBeLessThan(0.1);
+
+    const hopping = new RunPipeline();
+    let maxHopping = 0;
+    for (let ms = 0; ms <= 9500; ms += 33) {
+      const preJump = ms <= 5000;
+      const since = (ms - 5000) % 700;
+      const riseSw = !preJump && since < 400 ? 0.7 * Math.sin((Math.PI * since) / 400) : 0;
+      const result = hopping.update(
+        lowBounceKneePose(ms, 2.5, { riseSw, bounceOn: preJump, kneeOn: preJump }),
+      );
+      if (ms >= 7000) maxHopping = Math.max(maxHopping, result.continuous.smoothedSpeedMps);
+    }
+    expect(maxHopping).toBeLessThan(0.1);
+  });
+
+  it('does not bridge a plain knee tracking dropout as if it were a jump', () => {
+    const pipeline = new RunPipeline();
+    let maxRawWhileRefilling = 0;
+    for (let ms = 0; ms <= 7000; ms += 33) {
+      const kneesHidden = ms >= 4000 && ms < 4500;
+      const { continuous } = pipeline.update(
+        lowBounceKneePose(ms, 2.5, { hiddenLandmarks: kneesHidden ? [25, 26] : [] }),
+      );
+      if (ms >= 4500 && ms <= 5300) maxRawWhileRefilling = Math.max(maxRawWhileRefilling, continuous.speedMps);
+    }
+    expect(maxRawWhileRefilling).toBe(0);
+  });
 });
+
+const IMAGE_WIDTH_SW = WIDTH * (1280 / 720);
+
+function hopSw(ms: number, startMs: number, heightSw = 0.7): number {
+  return ms > startMs && ms < startMs + 500 ? heightSw * Math.sin((Math.PI * (ms - startMs)) / 500) : 0;
+}
+
+function lowBounceKneePose(
+  ms: number,
+  frequencyHz: number,
+  options: {
+    riseSw?: number;
+    bounceOn?: boolean;
+    kneeOn?: boolean;
+    kneeFrequencyHz?: number;
+    hiddenLandmarks?: number[];
+  } = {},
+) {
+  const t = ms / 1000;
+  const bounce = (options.bounceOn ?? true) ? 0.012 * Math.sin(2 * Math.PI * frequencyHz * t) : 0;
+  const kneeHz = options.kneeFrequencyHz ?? frequencyHz;
+  const lift = (options.kneeOn ?? true) ? 0.12 * Math.sin(Math.PI * kneeHz * t) : 0;
+  const shiftY = 0.15 - (options.riseSw ?? 0) * IMAGE_WIDTH_SW;
+  const base = pose(ms, {
+    kneeLeft: Math.max(0, lift),
+    kneeRight: Math.max(0, -lift),
+    hiddenLandmarks: options.hiddenLandmarks,
+  });
+  const landmarks = base.landmarks.map((point, index) => {
+    if (index === 11 || index === 12) return { ...point, y: point.y + shiftY + bounce };
+    if (index === 0) return { ...point, y: point.y + shiftY + bounce * 0.4 };
+    if (index === 23 || index === 24) return { ...point, y: point.y + shiftY + bounce * 0.33 };
+    return { ...point, y: point.y + shiftY };
+  });
+  return { ...base, landmarks };
+}
