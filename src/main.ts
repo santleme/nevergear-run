@@ -2,9 +2,10 @@ import type { PoseLandmarker } from '@mediapipe/tasks-vision';
 import { framingAdvice, HeadWarning, upsideDown, type FramingAdvice } from './detector/framing.ts';
 import { visibleImagePoint } from './detector/math.ts';
 import type { PoseSnapshot } from './detector/types.ts';
-import { createPoseLandmarker } from './landmarker.ts';
 import { RunPipeline } from './pipeline.ts';
 import { Recorder } from './recorder.ts';
+import { watchCamera } from './vision/cameraFeed.ts';
+import { createPoseLandmarker } from './vision/createLandmarker.ts';
 
 const element = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
 const video = element<HTMLVideoElement>('video');
@@ -13,7 +14,6 @@ const start = element<HTMLButtonElement>('start');
 const record = element<HTMLButtonElement>('record');
 const label = element<HTMLSelectElement>('label');
 
-const BASE = (import.meta.env?.BASE_URL ?? '/').replace(/\/?$/, '/');
 const GAIT = { still: 'PARADO', walk: 'ANDANDO', run: 'CORRENDO' } as const;
 const ADVICE: Record<FramingAdvice, string> = {
   'no-body': 'Apareça na câmera com os dois ombros',
@@ -23,16 +23,14 @@ const ADVICE: Record<FramingAdvice, string> = {
   'off-center': 'Vá para o meio da imagem',
 };
 const DRAW_MIN_CONFIDENCE = 0.5;
-// ?model=lite trades accuracy for speed on slow machines.
-const MODEL =
-  new URLSearchParams(location.search).get('model') === 'lite'
-    ? 'pose_landmarker_lite.59929e1d.task'
-    : 'pose_landmarker_full.5134a3aa.task';
 
 const pipeline = new RunPipeline();
 const head = new HeadWarning();
 let recording: { recorder: Recorder; label: string } | undefined;
-let session: { stream: MediaStream; landmarker: PoseLandmarker; frameId?: number } | undefined;
+let session:
+  | { stream: MediaStream; landmarker: PoseLandmarker; feed: ReturnType<typeof watchCamera>; staleTimer: number }
+  | undefined;
+let startToken = 0;
 
 let partNumber = 0;
 let activeParts = 0;
@@ -97,9 +95,11 @@ function stopRecording(): void {
 }
 
 function stopSession(): void {
+  startToken += 1;
   stopRecording();
   if (session) {
-    if (session.frameId !== undefined) video.cancelVideoFrameCallback(session.frameId);
+    window.clearInterval(session.staleTimer);
+    session.feed.stop();
     session.stream.getTracks().forEach((track) => track.stop());
     session.landmarker.close();
     session = undefined;
@@ -117,7 +117,19 @@ function stopSession(): void {
 addEventListener('beforeunload', (event) => {
   if (recording || activeParts > 0) event.preventDefault();
 });
-addEventListener('pagehide', stopSession);
+addEventListener('pagehide', (event) => {
+  const wasActive = session !== undefined || start.disabled;
+  stopSession();
+  if (event.persisted && wasActive) {
+    const state = element('state');
+    state.textContent = '—';
+    state.dataset.gait = '';
+    element('numbers').textContent = '';
+    element('advice').textContent = '';
+    start.textContent = 'Ligar câmera';
+    start.disabled = false;
+  }
+});
 
 function draw(snapshot: PoseSnapshot): number {
   const startedAt = performance.now();
@@ -184,49 +196,63 @@ function show(snapshot: PoseSnapshot): { pipelineMs: number; drawMs: number } {
   return { pipelineMs, drawMs };
 }
 
-function watch(current: { stream: MediaStream; landmarker: PoseLandmarker; frameId?: number }): void {
-  let lastTimestampMs = -1;
-  const onFrame = (now: number) => {
-    if (session !== current) return;
-    try {
-      if (video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA && video.videoWidth > 0 && video.videoHeight > 0) {
-        // MediaPipe VIDEO mode requires strictly increasing timestamps across frames.
-        const timestampMs = now > lastTimestampMs ? now : lastTimestampMs + 1;
-        lastTimestampMs = timestampMs;
-        measure(timestampMs);
-      }
-      current.frameId = video.requestVideoFrameCallback(onFrame);
-    } catch (error) {
-      stopSession();
-      const state = element('state');
-      state.textContent = 'ERRO';
-      state.dataset.gait = '';
-      element('numbers').textContent = '';
-      element('advice').textContent = `A detecção parou: ${error instanceof Error ? error.message : error}`;
-      start.textContent = 'Tentar de novo';
-      start.disabled = false;
-    }
-  };
-  const measure = (timestampMs: number) => {
-    const inferenceStartedAt = performance.now();
-    const result = current.landmarker.detectForVideo(video, timestampMs);
-    timings.inference.push(performance.now() - inferenceStartedAt);
-    const snapshot: PoseSnapshot = {
-      timestampMs,
-      landmarks: result.landmarks[0] ?? [],
-      worldLandmarks: result.worldLandmarks[0] ?? [],
-      trackingState: 'tracked',
-      bodyConfidence: 1,
-      frameWidth: video.videoWidth,
-      frameHeight: video.videoHeight,
-    };
-    if (recording) offer(recording.recorder.push(snapshot), recording.label);
-    const { pipelineMs, drawMs } = show(snapshot);
-    timings.pipeline.push(pipelineMs);
-    timings.draw.push(drawMs);
-    reportTimings(performance.now());
-  };
-  current.frameId = video.requestVideoFrameCallback(onFrame);
+function failSession(title: string, advice: string, buttonLabel = 'Tentar de novo'): void {
+  stopSession();
+  const state = element('state');
+  state.textContent = title;
+  state.dataset.gait = '';
+  element('numbers').textContent = '';
+  element('advice').textContent = advice;
+  start.textContent = buttonLabel;
+  start.disabled = false;
+}
+
+function showLost(): void {
+  const state = element('state');
+  setText('state', 'SEM RASTREIO');
+  if (state.dataset.gait !== '') state.dataset.gait = '';
+  setText('numbers', '');
+}
+
+function attachFeed(stream: MediaStream, track: MediaStreamTrack, landmarker: PoseLandmarker): void {
+  let droppedStale = false;
+  const feed = watchCamera(video, track, {
+    frame(timestampMs) {
+      droppedStale = false;
+      const inferenceStartedAt = performance.now();
+      const result = landmarker.detectForVideo(video, timestampMs);
+      timings.inference.push(performance.now() - inferenceStartedAt);
+      const snapshot: PoseSnapshot = {
+        timestampMs,
+        landmarks: result.landmarks[0] ?? [],
+        worldLandmarks: result.worldLandmarks[0] ?? [],
+        trackingState: 'tracked',
+        bodyConfidence: 1,
+        frameWidth: video.videoWidth,
+        frameHeight: video.videoHeight,
+      };
+      if (recording) offer(recording.recorder.push(snapshot), recording.label);
+      const { pipelineMs, drawMs } = show(snapshot);
+      timings.pipeline.push(pipelineMs);
+      timings.draw.push(drawMs);
+      reportTimings(performance.now());
+    },
+    ended() {
+      failSession('SEM CÂMERA', 'A câmera foi desconectada.', 'Ligar câmera');
+    },
+    error(error) {
+      failSession('ERRO', `A detecção parou: ${error instanceof Error ? error.message : error}`);
+    },
+  });
+  const staleTimer = window.setInterval(() => {
+    if (!session || droppedStale || !feed.stale(performance.now())) return;
+    droppedStale = true;
+    pipeline.reset();
+    head.reset();
+    overlay.getContext('2d')?.clearRect(0, 0, overlay.width, overlay.height);
+    showLost();
+  }, 500);
+  session = { stream, landmarker, feed, staleTimer };
 }
 
 start.addEventListener('click', async () => {
@@ -244,25 +270,47 @@ start.addEventListener('click', async () => {
     element('advice').textContent = 'Seu navegador não suporta requestVideoFrameCallback.';
     return;
   }
+  const token = ++startToken;
   start.disabled = true;
   start.textContent = 'Carregando…';
   let stream: MediaStream | undefined;
+  let landmarker: PoseLandmarker | undefined;
   try {
     stream = await navigator.mediaDevices.getUserMedia({
       video: { width: { ideal: 1280 }, height: { ideal: 720 }, facingMode: 'user' },
     });
+    const track = stream.getVideoTracks()[0];
+    if (!track) throw new Error('Nenhuma câmera encontrada.');
+    if (token !== startToken) {
+      stream.getTracks().forEach((t) => t.stop());
+      return;
+    }
     video.srcObject = stream;
     await video.play();
-    const landmarker = await createPoseLandmarker(`${BASE}mediapipe/models/${MODEL}`);
-    session = { stream, landmarker };
+    landmarker = await createPoseLandmarker();
+    if (token !== startToken) {
+      stream.getTracks().forEach((t) => t.stop());
+      landmarker.close();
+      video.srcObject = null;
+      return;
+    }
+    if (track.readyState === 'ended') {
+      stream.getTracks().forEach((t) => t.stop());
+      landmarker.close();
+      video.srcObject = null;
+      failSession('SEM CÂMERA', 'A câmera foi desconectada.', 'Ligar câmera');
+      return;
+    }
     lastTimingReportAt = performance.now();
-    watch(session);
+    attachFeed(stream, track, landmarker);
     start.textContent = 'Desligar câmera';
     start.disabled = false;
     record.disabled = false;
   } catch (error) {
     stream?.getTracks().forEach((track) => track.stop());
+    landmarker?.close();
     video.srcObject = null;
+    if (token !== startToken) return;
     element('advice').textContent = `Não deu para iniciar: ${error instanceof Error ? error.message : error}`;
     start.textContent = 'Tentar de novo';
     start.disabled = false;

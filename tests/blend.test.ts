@@ -33,4 +33,13 @@ describe('speed blend', () => {
       expect((normalized - STRIDES[name].offset + 1) % 1).toBeCloseTo(0.3, 9);
     }
   });
+
+  it('wraps negative phases inside the clip duration', () => {
+    for (const name of ['walk', 'sprint'] as const) {
+      const time = clipTime(name, -0.4);
+      expect(time).toBeGreaterThanOrEqual(0);
+      expect(time).toBeLessThan(STRIDES[name].duration);
+      expect(time).toBeCloseTo(clipTime(name, 0.6), 9);
+    }
+  });
 });

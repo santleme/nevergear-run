@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 import type { RunnerState } from '../net/protocol.ts';
 import { MAX_REMOTES, unpackAppearance } from '../net/protocol.ts';
-import { TRAIL_LENGTH, TrailMap, zoneAt } from '../trail/map.ts';
+import { TrailMap, zoneAt } from '../trail/map.ts';
 import { approach, lapDelta, wrap } from '../trail/math.ts';
 import { RIVALS } from '../trail/rivals.ts';
 import type { Npc, NpcGait } from '../trail/types.ts';
@@ -11,6 +11,7 @@ import { CHARACTERS, DEFAULT_APPEARANCE, type Appearance } from './characters.ts
 import { playerSpeedFromTelemetry } from './playerSpeed.ts';
 import { buildScenery, type Scenery } from './scenery.ts';
 import { loadSceneryAssets } from './sceneryAssets.ts';
+import { computeStandings } from './standings.ts';
 
 export interface RunnerTelemetry {
   gait: 'still' | 'walk' | 'run';
@@ -139,11 +140,11 @@ export class TrailScene {
     this.resize();
   }
 
-  async load(): Promise<void> {
+  async load(initialAppearance: Appearance = DEFAULT_APPEARANCE): Promise<void> {
     const [, scenery] = await Promise.all([this.assets.load(this.onAssetProgress), loadSceneryAssets()]);
     this.scenery = buildScenery(this.map, scenery);
     this.scene.add(this.scenery.group);
-    this.setAppearance(DEFAULT_APPEARANCE);
+    this.setAppearance(initialAppearance);
     this.world.npcs.forEach((npc, i) => {
       const rig = this.assets.create(npcAppearance(i));
       this.npcRigs.set(npc.id, rig);
@@ -177,7 +178,7 @@ export class TrailScene {
   /** Puts the player at a given distance, for inspecting the map. */
   jumpTo(distance: number): void {
     // Kept as total metres, as the other runners expect; stepping back past the start goes round.
-    this.playerDistance = distance < 0 ? wrap(distance, TRAIL_LENGTH) : distance;
+    this.playerDistance = distance < 0 ? wrap(distance, this.map.length) : distance;
     this.finished = false;
     this.step(0);
   }
@@ -230,8 +231,46 @@ export class TrailScene {
   }
 
   leftRoom(): void {
+    for (const remote of this.remotes.values()) remote.rig?.dispose();
+    this.remotes.clear();
     this.myFinishOrder = undefined;
     this.finishOrders.clear();
+  }
+
+  dispose(): void {
+    this.resizeObserver.disconnect();
+    this.leftRoom();
+    this.playerRig?.dispose();
+    this.playerRig = undefined;
+    for (const rig of this.npcRigs.values()) rig.dispose();
+    this.npcRigs.clear();
+    if (this.scenery) {
+      const geometries = new Set<THREE.BufferGeometry>();
+      const materials = new Set<THREE.Material>();
+      const textures = new Set<THREE.Texture>();
+      this.scenery.group.traverse((node) => {
+        if (!(node instanceof THREE.Mesh)) return;
+        geometries.add(node.geometry);
+        const list = Array.isArray(node.material) ? node.material : [node.material];
+        for (const material of list) {
+          materials.add(material);
+          for (const value of Object.values(material)) {
+            if (value instanceof THREE.Texture) textures.add(value);
+          }
+        }
+      });
+      geometries.forEach((geometry) => geometry.dispose());
+      textures.forEach((texture) => texture.dispose());
+      materials.forEach((material) => material.dispose());
+      this.scenery.group.removeFromParent();
+      this.scenery = undefined;
+    }
+    this.shadows.geometry.dispose();
+    const shadowMaterial = this.shadows.material as THREE.MeshBasicMaterial;
+    shadowMaterial.alphaMap?.dispose();
+    shadowMaterial.dispose();
+    this.assets.dispose();
+    this.renderer.dispose();
   }
 
   remotePosition = (id: number): THREE.Vector3 | undefined => this.remotes.get(id)?.position;
@@ -249,7 +288,7 @@ export class TrailScene {
     this.playerLane = approach(this.playerLane, this.targetLane, safeDt, 0.2);
     // Looking around the map goes round and round; only a race has a finish.
     this.inspecting = options.inspecting;
-    if (!options.inspecting) this.finished ||= this.playerDistance >= TRAIL_LENGTH;
+    if (!options.inspecting) this.finished ||= this.playerDistance >= this.map.length;
     this.started ||= options.inspecting || this.playerSpeed > START_SPEED;
     this.step(safeDt);
     return {
@@ -258,7 +297,7 @@ export class TrailScene {
       cadence: telemetry.cadenceSpm,
       place: this.place,
       runners: this.runnerCount,
-      progress01: Math.min(1, this.lapPosition() / TRAIL_LENGTH),
+      progress01: Math.min(1, this.lapPosition() / this.map.length),
       zone: zoneAt(this.playerDistance).name,
       finished: this.finished,
     };
@@ -306,7 +345,7 @@ export class TrailScene {
 
   /** While inspecting, what is shown and shared stays within one lap, so nothing reads as a finish. */
   private lapPosition(): number {
-    return this.inspecting ? wrap(this.playerDistance, TRAIL_LENGTH) : this.playerDistance;
+    return this.inspecting ? wrap(this.playerDistance, this.map.length) : this.playerDistance;
   }
 
   /** Moves everyone else, poses every runner and draws one frame. */
@@ -389,16 +428,19 @@ export class TrailScene {
   private refreshStandings(): void {
     // Against the rivals the finishing times decide; other players only report how far they are.
     const standings = this.world.standings();
-    const remotes = [...this.remotes.values()];
-    const mine = standings.find((entry) => entry.id === 'player')?.place ?? 1;
-    // Once across the line the relay's order decides. It tells this player of its own finish before
-    // any later one, so while that is still on its way every finish already known came first.
-    const ahead = this.finished
-      ? [...this.finishOrders.values()].filter((order) => this.myFinishOrder === undefined || order < this.myFinishOrder)
-      : remotes.filter((r) => r.state.s > this.playerDistance);
-    this.place = mine + ahead.length;
-    // A finisher replayed by the relay may not have sent a position yet; they still count.
-    const unseen = [...this.finishOrders.keys()].filter((id) => !this.remotes.has(id)).length;
-    this.runnerCount = standings.length + remotes.length + unseen;
+    const localPlace = standings.find((entry) => entry.id === 'player')?.place ?? 1;
+    const remoteDistances = new Map<number, number>();
+    for (const [id, remote] of this.remotes) remoteDistances.set(id, remote.state.s);
+    const { place, runners } = computeStandings({
+      localPlace,
+      localCount: standings.length,
+      playerDistance: this.playerDistance,
+      finished: this.finished,
+      myFinishOrder: this.myFinishOrder,
+      remotes: remoteDistances,
+      finishOrders: this.finishOrders,
+    });
+    this.place = place;
+    this.runnerCount = runners;
   }
 }

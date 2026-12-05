@@ -8,8 +8,10 @@ Requer **Node 24.x** (os scripts `.ts` usam type-stripping nativo).
 ```bash
 npm install
 npm run dev             # http://localhost:5173
-npm run typecheck       # checa src/ (navegador) e tests/scripts (Node)
+npm run preview         # serve dist/ com o relay local de sala
+npm run typecheck       # checa src/ (navegador) e server/tests/scripts (Node)
 npm test
+npm run validate        # checa os critérios geométricos da trilha, sem navegador
 npm run build           # copia o runtime WASM, confere SHA256SUMS, typecheck e bundle
 npm run replay -- gravacao.json
 npm run simulate-trail  # balanceamento dos NPCs da trilha
@@ -31,7 +33,8 @@ de `@mediapipe/tasks-vision` para `public/mediapipe/wasm/` e valida os modelos e
   e botão para remover da memória (elas somem se a página for fechada); o `replay` trata cada
   parte como uma gravação separada.
 - O MediaPipe tenta enviar métricas de uso ao Google; a política `connect-src 'self'` em
-  `index.html` bloqueia esse envio.
+  `index.html` (e `connect-src 'self' blob: data:` em `game.html` e `showcase.html`, para texturas
+  embutidas nos arquivos GLB/GLTF locais) bloqueia envios externos.
 
 ## Trilha 3D (`/game.html`)
 
@@ -43,7 +46,7 @@ corrida") aparece o resumo, separando o medido do estimado.
 - `?validate=1`: relatório PASS/FAIL completo no navegador, com draw calls e FPS.
 - `npm run validate`: os critérios geométricos, sem navegador.
 
-**Sala:** "Entrar na sala" usa um relay no próprio `npm run dev` / `vite preview` (sala única,
+**Sala:** "Entrar na sala" usa um relay no próprio `npm run dev` / `npm run preview` (sala única,
 nada é guardado). Cada um envia posição, velocidade, avatar e comemoração a 15 Hz. O relay só aceita
 conexões com Host `localhost`, `127.0.0.1` ou `[::1]` (contra DNS rebinding), então outras máquinas
 da rede não entram na sala; `npm run dev` só escuta em `localhost`. Não há largada sincronizada nem
@@ -58,10 +61,18 @@ distância abafa os agudos. O microfone passa por um passa-altas, pela supressã
 (WASM em `AudioWorklet`) e por um compressor; a saída passa por um limitador. Corredores a mais de 22 m deixam de receber e de tocar áudio até voltarem a menos de 18 m,
 sem fechar a conexão. Use fones para evitar microfonia.
 
+## Comparador de assets (`/showcase.html`)
+
+Palco 3D isolado para comparar amostras CC0 de corredores (`?mode=characters`) e árvores
+(`?mode=environment`) sob a mesma iluminação e escala, sem webcam nem MediaPipe.
+
 ## Como decide
 
-Os ombros sobem e descem juntos a cada passo. Essa oscilação, medida em larguras de ombro,
-separa corrida de parado ou de só mexer os braços. Marcha é percebida pelo balanço lateral.
+Os ombros sobem e descem juntos a cada passo. Essa oscilação, medida em larguras de ombro e
+corroborada por cabeça ou quadril quando visíveis, separa corrida de parado ou de só mexer os
+braços. Marcha é percebida pelo balanço lateral. `LocomotionAnalyzer` fornece o rótulo de marcha
+(`parado`, `andando`, `correndo`); na trilha 3D (`/game.html`), a velocidade virtual contínua vem
+de `ContinuousSpeedEstimator` (`src/detector/continuousSpeed.ts`).
 
 A velocidade virtual é `cadência × comprimento de passada`: a passada vem da cadência sozinha
 (curva calibrada de 0,55 m a 1,95 m entre 60 e 300 passos/min, como na corrida real, onde a

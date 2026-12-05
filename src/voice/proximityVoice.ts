@@ -52,6 +52,8 @@ interface PeerSession {
   sender?: RTCRtpSender;
   /** What `sender` was last asked to send; undefined after a failure, so that it is asked again. */
   sending?: MediaStreamTrack | null;
+  lastCutoffHz?: number;
+  lastGain?: number;
   sink?: HTMLAudioElement;
 }
 
@@ -82,6 +84,7 @@ export class ProximityVoice {
   private asking: Promise<void> = Promise.resolve();
   private muted = false;
   private disposed = false;
+  private readonly lifecycle = new AbortController();
   private readonly bridge: MultiplayerVoiceBridge;
   private readonly options: ProximityVoiceOptions;
 
@@ -185,6 +188,7 @@ export class ProximityVoice {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    this.lifecycle.abort();
     for (const stop of this.unsubscribe) stop();
     this.unsubscribe = [];
     for (const peerId of [...this.peers.keys()]) this.drop(peerId);
@@ -268,6 +272,7 @@ export class ProximityVoice {
         this.context,
         stream,
         this.options.noiseSuppression ?? true,
+        this.lifecycle.signal,
       );
     } catch (error) {
       console.warn('Voice microphone processing failed', error);
@@ -335,7 +340,12 @@ export class ProximityVoice {
         const { connection } = session;
         await this.describeRemote(connection, 'offer', signal.sdp);
         if (this.peers.get(peerId) !== session) return;
-        this.addSender(session, connection.getTransceivers()[0]!);
+        const transceiver = connection.getTransceivers().find((t) => t.receiver.track?.kind === 'audio');
+        if (!transceiver) {
+          this.drop(peerId);
+          return;
+        }
+        this.addSender(session, transceiver);
         await this.flushCandidates(session);
         await connection.setLocalDescription(await connection.createAnswer());
         if (this.peers.get(peerId) !== session) return;
@@ -518,7 +528,8 @@ export class ProximityVoice {
   }
 
   /** Air absorption and occlusion. `immediate` skips the smoothing for a voice that is not playing yet. */
-  private shape(peerId: string, { airFilter, occlusionGain }: PeerSession, immediate: boolean): void {
+  private shape(peerId: string, session: PeerSession, immediate: boolean): void {
+    const { airFilter, occlusionGain } = session;
     const pose = this.positions.get(peerId);
     if (!airFilter || !occlusionGain || !pose) return;
     const distance = this.localPose ? distanceBetween(this.localPose, pose) : 0;
@@ -526,6 +537,17 @@ export class ProximityVoice {
       computeAirAbsorptionHz(distance, this.config),
       this.occlusion.get(peerId) ?? 0,
     );
+    if (
+      !immediate &&
+      session.lastCutoffHz !== undefined &&
+      session.lastGain !== undefined &&
+      Math.abs(cutoffHz - session.lastCutoffHz) < 0.5 &&
+      Math.abs(gain - session.lastGain) < 0.0005
+    ) {
+      return;
+    }
+    session.lastCutoffHz = cutoffHz;
+    session.lastGain = gain;
     const now = this.context!.currentTime;
     for (const [param, value] of [[airFilter.frequency, cutoffHz], [occlusionGain.gain, gain]] as const) {
       if (immediate) {
@@ -568,6 +590,7 @@ export class ProximityVoice {
       session.sink.remove();
     }
     session.source = session.airFilter = session.occlusionGain = session.panner = session.sink = undefined;
+    session.lastCutoffHz = session.lastGain = undefined;
     session.audible = false;
   }
 

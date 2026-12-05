@@ -3,7 +3,8 @@ import * as THREE from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 
-const ROOT = '/assets/kenney';
+const BASE = (import.meta.env?.BASE_URL ?? '/').replace(/\/?$/, '/');
+const ROOT = `${BASE}assets/kenney`;
 
 export const MODEL_FILES = {
   trees: ['tree_oak', 'tree_default', 'tree_detailed', 'tree_fat', 'tree_pineRoundC', 'tree_pineDefaultA', 'tree_pineTallA_detailed'],

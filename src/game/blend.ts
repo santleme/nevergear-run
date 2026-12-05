@@ -51,4 +51,4 @@ export function strideFrequency(speed: number, weights = blendWeights(speed)): n
 }
 
 export const clipTime = (name: Locomotion, phase: number) =>
-  ((phase + STRIDES[name].offset) % 1) * STRIDES[name].duration;
+  ((((phase + STRIDES[name].offset) % 1) + 1) % 1) * STRIDES[name].duration;

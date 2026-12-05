@@ -2,6 +2,8 @@
 <html lang="pt-BR">
   <head>
     <meta charset="UTF-8" />
+    <!-- Embedded textures inside local GLB samples decode via blob:/data: URLs. -->
+    <meta http-equiv="Content-Security-Policy" content="connect-src 'self' blob: data:" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="theme-color" content="#edf1e5" />
     <title>Nevergear Run — Comparador de assets</title>
@@ -104,7 +106,7 @@
     <div class="page">
       <header class="topbar">
         <div class="wordmark"><span class="mark">N</span><span>Nevergear / Run</span></div>
-        <div class="top-meta"><span>Comparador de assets</span><span class="top-note">Modelos 3D reais · CC0</span><a href="/">Detector</a></div>
+        <div class="top-meta"><span>Comparador de assets</span><span class="top-note">Modelos 3D reais · CC0</span><a href="./game.html">Trilha 3D</a><a href="./">Detector</a></div>
       </header>
 
       <main>
@@ -116,7 +118,7 @@
           </div>
           <div class="mode-switch" role="group" aria-label="Tipo de asset">
             <button type="button" data-mode="characters" aria-pressed="true">Corredores <span>04</span></button>
-            <button type="button" data-mode="environment" aria-pressed="false">Trilha <span>04</span></button>
+            <button type="button" data-mode="environment" aria-pressed="false">Trilha <span>03</span></button>
           </div>
         </section>
 

@@ -109,10 +109,56 @@ const SPARSE_INTERVAL_MS = 60;
 const MIN_SPRINT_HZ = 3;
 /** Cycles per frame beyond which a sampled oscillation cannot be told apart from its alias. */
 const MAX_CYCLES_PER_FRAME = 0.47;
+const SPRINT_COARSE_STEP_HZ = 0.1;
+const SPRINT_COARSE_MIN_R2 = 0.55;
 const SPRINT_SEARCH_STEP_HZ = 0.02;
 const MIN_SPRINT_FIT_R2 = 0.9;
 const MIN_SPRINT_SAMPLES = 10;
 const MIN_SPRINT_SPAN_MS = 1200;
+/** In-phase head or hip fraction matching BounceDetector: arm-only recordings stay under 0.45, running starts at 0.71. */
+const CORROBORATION_GATE_START = 0.42;
+const CORROBORATION_GATE_FULL = 0.62;
+const CORROBORATION_MIN_COS_PHASE = 0.5;
+const SHOULDER_BALANCE_START = 0.25;
+const SHOULDER_BALANCE_FULL = 0.5;
+const MIN_STRIDE_FIT_SAMPLES = 6;
+const MIN_STRIDE_WINDOW_MS = 800;
+const MIN_STRIDE_PIVOT_RATIO = 0.01;
+/** Alternating-knee corroboration thresholds aligned with CadenceTracker. */
+const KNEE_WINDOW_MS = 2000;
+const KNEE_MIN_SPAN_MS = 950;
+const KNEE_RECENT_MS = 450;
+const KNEE_DROPOUT_MS = 350;
+const KNEE_MIN_SPREAD_SW = 0.1;
+const KNEE_QUIET_SPREAD_SW = 0.04;
+const KNEE_MIN_CYCLE_MS = MIN_PERIOD_MS * 2;
+const KNEE_MAX_CYCLE_MS = 1000;
+/** Smooth roll-off just past KNEE_MAX_CYCLE_MS so minor shoulder-period jitter at 120 spm does not flutter. */
+const KNEE_CYCLE_GATE_END_MS = 1060;
+/** Maximum relative step-frequency gap between alternating knees and shoulder bounce. */
+const KNEE_CADENCE_TOLERANCE = 0.18;
+/** Wider peak-search band so linear-detrending drift near the cycle edges cannot drop a matching peak. */
+const KNEE_SEARCH_MIN_CYCLE_MS = Math.floor(KNEE_MIN_CYCLE_MS / (1 + KNEE_CADENCE_TOLERANCE));
+const KNEE_SEARCH_MAX_CYCLE_MS = Math.ceil(KNEE_CYCLE_GATE_END_MS / (1 - KNEE_CADENCE_TOLERANCE));
+/** Lookback to recognize that a pre-jump run relied on knees even if takeoff ascent briefly lifts the head. */
+const KNEE_JUMP_RECOGNITION_MS = JUMP_RECOGNITION_MS + 150;
+/** From jump recognition: longest time the post-jump knee bridge may stand in while knee history refills. */
+const MAX_KNEE_JUMP_HOLD_MS = MAX_JUMP_BRIDGE_MS + 1600;
+
+interface HarmonicFit {
+  cos: number;
+  sin: number;
+  rms: number;
+  r2: number;
+}
+
+interface Corroboration {
+  factor: number;
+  kneeCorroborated: boolean;
+  kneeBridged: boolean;
+}
+
+const NO_KNEE_CORROBORATION: Corroboration = { factor: 0, kneeCorroborated: false, kneeBridged: false };
 
 interface Evidence {
   frequencyHz: number;
@@ -132,6 +178,10 @@ interface Evidence {
 interface Measurement extends Evidence {
   /** Whether the recent samples sufficed to measure an amplitude at all. */
   covered: boolean;
+  /** Whether alternating knees directly confirmed this frame's bounce via periodicity. */
+  kneeCorroborated: boolean;
+  /** Whether this frame relied on the post-jump knee refill bridge. */
+  kneeBridged: boolean;
 }
 
 function clamp01(value: number): number {
@@ -221,51 +271,36 @@ function trim(entries: TimedValue[], nowMs: number, maxAgeMs: number): void {
   entries.length = retained;
 }
 
-function rms(entries: readonly TimedValue[], nowMs: number, maxAgeMs: number, centered: boolean): number {
-  const values = entries.filter((entry) => nowMs - entry.t <= maxAgeMs).map((entry) => entry.value);
-  if (values.length < 2) return 0;
-  const mean = centered ? values.reduce((sum, value) => sum + value, 0) / values.length : 0;
-  return Math.sqrt(values.reduce((sum, value) => sum + (value - mean) ** 2, 0) / values.length);
-}
-
-function solve3(matrix: readonly (readonly number[])[], rhs: readonly number[]): number[] | undefined {
-  const rows = matrix.map((row, index) => [row[0]!, row[1]!, row[2]!, rhs[index]!]);
-  for (let column = 0; column < 3; column += 1) {
-    let pivot = column;
-    for (let row = column + 1; row < 3; row += 1) {
-      if (Math.abs(rows[row]![column]!) > Math.abs(rows[pivot]![column]!)) pivot = row;
-    }
-    if (Math.abs(rows[pivot]![column]!) < 1e-10) return undefined;
-    if (pivot !== column) {
-      const temporary = rows[column]!;
-      rows[column] = rows[pivot]!;
-      rows[pivot] = temporary;
-    }
-    for (let row = 0; row < 3; row += 1) {
-      if (row === column) continue;
-      const factor = rows[row]![column]! / rows[column]![column]!;
-      for (let index = column; index < 4; index += 1) rows[row]![index]! -= factor * rows[column]![index]!;
-    }
+function rms(
+  entries: readonly TimedValue[],
+  nowMs: number,
+  maxAgeMs: number,
+  centered: boolean,
+  afterMs = Number.NEGATIVE_INFINITY,
+): number {
+  let count = 0;
+  let sum = 0;
+  for (let i = entries.length - 1; i >= 0 && nowMs - entries[i]!.t <= maxAgeMs && entries[i]!.t > afterMs; i -= 1) {
+    sum += entries[i]!.value;
+    count += 1;
   }
-  return rows.map((row, index) => row[3]! / row[index]!);
-}
-
-function frobeniusCondition3(matrix: readonly (readonly number[])[]): number | undefined {
-  const columns = [
-    solve3(matrix, [1, 0, 0]),
-    solve3(matrix, [0, 1, 0]),
-    solve3(matrix, [0, 0, 1]),
-  ];
-  if (columns.some((column) => column === undefined)) return undefined;
-  const norm = (values: readonly number[]) => Math.sqrt(values.reduce((sum, value) => sum + value * value, 0));
-  const matrixNorm = norm(matrix.flat());
-  const inverseNorm = norm(columns.flatMap((column) => column!));
-  return matrixNorm * inverseNorm;
+  if (count < 2) return 0;
+  const mean = centered ? sum / count : 0;
+  let sumSq = 0;
+  for (let i = entries.length - 1; i >= 0 && nowMs - entries[i]!.t <= maxAgeMs && entries[i]!.t > afterMs; i -= 1) {
+    const delta = entries[i]!.value - mean;
+    sumSq += delta * delta;
+  }
+  return Math.sqrt(sumSq / count);
 }
 
 /** Least-squares sinusoid at one frequency; the intercept keeps posture out of the fit. */
-function harmonicFit(window: readonly TimedValue[], frequencyHz: number): { rms: number; r2: number } | undefined {
-  const originMs = (window[0]!.t + window[window.length - 1]!.t) / 2;
+function harmonicFit(
+  entries: readonly TimedValue[],
+  startIndex: number,
+  frequencyHz: number,
+  originMs = (entries[startIndex]!.t + entries[entries.length - 1]!.t) / 2,
+): HarmonicFit | undefined {
   let n = 0;
   let sumC = 0;
   let sumS = 0;
@@ -276,8 +311,10 @@ function harmonicFit(window: readonly TimedValue[], frequencyHz: number): { rms:
   let sumCY = 0;
   let sumSY = 0;
   let sumYY = 0;
-  for (const entry of window) {
-    const phase = (2 * Math.PI * frequencyHz * (entry.t - originMs)) / 1000;
+  const omega = (2 * Math.PI * frequencyHz) / 1000;
+  for (let i = startIndex; i < entries.length; i += 1) {
+    const entry = entries[i]!;
+    const phase = omega * (entry.t - originMs);
     const cosine = Math.cos(phase);
     const sine = Math.sin(phase);
     const value = entry.value;
@@ -292,40 +329,150 @@ function harmonicFit(window: readonly TimedValue[], frequencyHz: number): { rms:
     sumSY += sine * value;
     sumYY += value * value;
   }
-  const normal = [
-    [n, sumC, sumS],
-    [sumC, sumCC, sumCS],
-    [sumS, sumCS, sumSS],
-  ];
-  const condition = frobeniusCondition3(normal);
-  if (condition === undefined || condition > MAX_HARMONIC_CONDITION) return undefined;
-  const fit = solve3(normal, [sumY, sumCY, sumSY]);
-  if (!fit) return undefined;
+  // Closed-form inverse of the symmetric 3x3 normal matrix to avoid per-call allocations.
+  const c00 = sumCC * sumSS - sumCS * sumCS;
+  const c01 = sumS * sumCS - sumC * sumSS;
+  const c02 = sumC * sumCS - sumS * sumCC;
+  const c11 = n * sumSS - sumS * sumS;
+  const c12 = sumC * sumS - n * sumCS;
+  const c22 = n * sumCC - sumC * sumC;
+  const det = n * c00 + sumC * c01 + sumS * c02;
+  if (Math.abs(det) < 1e-10) return undefined;
+  const matrixNormSq = n * n + sumCC * sumCC + sumSS * sumSS + 2 * (sumC * sumC + sumS * sumS + sumCS * sumCS);
+  const inverseNormSq =
+    (c00 * c00 + c11 * c11 + c22 * c22 + 2 * (c01 * c01 + c02 * c02 + c12 * c12)) / (det * det);
+  if (Math.sqrt(matrixNormSq * inverseNormSq) > MAX_HARMONIC_CONDITION) return undefined;
+  const invDet = 1 / det;
+  const intercept = (c00 * sumY + c01 * sumCY + c02 * sumSY) * invDet;
+  const cos = (c01 * sumY + c11 * sumCY + c12 * sumSY) * invDet;
+  const sin = (c02 * sumY + c12 * sumCY + c22 * sumSY) * invDet;
   const total = sumYY - (sumY * sumY) / n;
-  const residual = sumYY - fit[0]! * sumY - fit[1]! * sumCY - fit[2]! * sumSY;
-  return { rms: Math.hypot(fit[1]!, fit[2]!) / Math.SQRT2, r2: total > 1e-12 ? 1 - residual / total : 0 };
+  const residual = sumYY - intercept * sumY - cos * sumCY - sin * sumSY;
+  return { cos, sin, rms: Math.hypot(cos, sin) / Math.SQRT2, r2: total > 1e-12 ? 1 - residual / total : 0 };
 }
 
-/** Displacement RMS over the recent window, or undefined when it holds too little to tell. */
-function harmonicRms(
+function windowStartIndex(entries: readonly TimedValue[], nowMs: number, reachMs: number): number {
+  let start = entries.length;
+  while (start > 0 && nowMs - entries[start - 1]!.t <= reachMs) start -= 1;
+  return start;
+}
+
+/** Harmonic fit over the recent window, or undefined when it holds too little to tell. */
+function harmonicWindowFit(
   entries: readonly TimedValue[],
   nowMs: number,
   windowMs: number,
   frequencyHz: number,
-): number | undefined {
-  // A camera hitch holds no evidence, so the window reaches back past the longest one inside it.
-  let hitchMs = 0;
-  for (let i = entries.length - 1; i > 0 && nowMs - entries[i]!.t <= windowMs; i -= 1) {
-    const gapMs = entries[i]!.t - entries[i - 1]!.t;
-    if (gapMs > MAX_DERIVATIVE_GAP_MS && gapMs <= MAX_CAMERA_HITCH_MS) hitchMs = Math.max(hitchMs, gapMs);
+  reachMsOverride?: number,
+  originMs?: number,
+): HarmonicFit | undefined {
+  if (frequencyHz <= 0) return undefined;
+  let reachMs = reachMsOverride;
+  if (reachMs === undefined) {
+    // A camera hitch holds no evidence, so the window reaches back past the longest one inside it.
+    let hitchMs = 0;
+    for (let i = entries.length - 1; i > 0 && nowMs - entries[i]!.t <= windowMs; i -= 1) {
+      const gapMs = entries[i]!.t - entries[i - 1]!.t;
+      if (gapMs > MAX_DERIVATIVE_GAP_MS && gapMs <= MAX_CAMERA_HITCH_MS) hitchMs = Math.max(hitchMs, gapMs);
+    }
+    reachMs = windowMs + hitchMs;
   }
-  const reachMs = windowMs + hitchMs;
-  const window = entries.filter((entry) => nowMs - entry.t <= reachMs);
-  if (window.length < MIN_HARMONIC_SAMPLES || frequencyHz <= 0) return undefined;
+  const start = windowStartIndex(entries, nowMs, reachMs);
+  if (entries.length - start < MIN_HARMONIC_SAMPLES) return undefined;
   const periodMs = 1000 / frequencyHz;
-  const spanMs = window[window.length - 1]!.t - window[0]!.t;
+  const spanMs = entries[entries.length - 1]!.t - entries[start]!.t;
   if (spanMs < Math.min(windowMs * 0.65, periodMs * 0.7)) return undefined;
-  return harmonicFit(window, frequencyHz)?.rms;
+  return harmonicFit(entries, start, frequencyHz, originMs);
+}
+
+/** Signed in-phase fraction of `ref` carried by `aux`; rejects quadrature and anti-phase motion. */
+function inPhaseProjection(aux: HarmonicFit, ref: HarmonicFit): number {
+  const refEnergy = ref.cos * ref.cos + ref.sin * ref.sin;
+  const auxEnergy = aux.cos * aux.cos + aux.sin * aux.sin;
+  if (refEnergy <= 1e-12 || auxEnergy <= 1e-12) return 0;
+  const dot = aux.cos * ref.cos + aux.sin * ref.sin;
+  if (dot / Math.sqrt(refEnergy * auxEnergy) < CORROBORATION_MIN_COS_PHASE) return 0;
+  return dot / refEnergy;
+}
+
+/**
+ * Fits `[1, cos(ωt), sin(ωt), cos(ωt/2), sin(ωt/2)]` jointly to shoulder midpoint and half-tilt
+ * `(left - right) / 2` over a stride-length window so opposing half-frequency shoulder roll cannot
+ * leak into the step-frequency bounce comparison, even with uneven camera timestamps.
+ */
+function fitStepWithoutStride(
+  midEntries: readonly TimedValue[],
+  tiltEntries: readonly TimedValue[],
+  nowMs: number,
+  frequencyHz: number,
+): { mid: HarmonicFit; tilt: HarmonicFit } | undefined {
+  if (frequencyHz <= 0 || midEntries.length !== tiltEntries.length) return undefined;
+  const stridePeriodMs = 2000 / frequencyHz;
+  const windowMs = Math.min(HISTORY_MS, Math.max(stridePeriodMs, MIN_STRIDE_WINDOW_MS));
+  const start = windowStartIndex(midEntries, nowMs, windowMs);
+  const n = midEntries.length - start;
+  if (n < MIN_STRIDE_FIT_SAMPLES) return undefined;
+  const spanMs = midEntries[midEntries.length - 1]!.t - midEntries[start]!.t;
+  if (spanMs < Math.min(windowMs * 0.75, stridePeriodMs * 0.75)) return undefined;
+
+  const originMs = (midEntries[start]!.t + midEntries[midEntries.length - 1]!.t) / 2;
+  const omega = (2 * Math.PI * frequencyHz) / 1000;
+  const halfOmega = omega * 0.5;
+  const aug = Array.from({ length: 5 }, () => new Float64Array(7));
+  const basis = new Float64Array(5);
+  basis[0] = 1;
+  for (let i = start; i < midEntries.length; i += 1) {
+    const dt = midEntries[i]!.t - originMs;
+    const stepPhase = omega * dt;
+    const stridePhase = halfOmega * dt;
+    basis[1] = Math.cos(stepPhase);
+    basis[2] = Math.sin(stepPhase);
+    basis[3] = Math.cos(stridePhase);
+    basis[4] = Math.sin(stridePhase);
+    const midVal = midEntries[i]!.value;
+    const tiltVal = tiltEntries[i]!.value;
+    for (let r = 0; r < 5; r += 1) {
+      const row = aug[r]!;
+      const br = basis[r]!;
+      for (let c = r; c < 5; c += 1) row[c]! += br * basis[c]!;
+      row[5]! += br * midVal;
+      row[6]! += br * tiltVal;
+    }
+  }
+  for (let r = 1; r < 5; r += 1) {
+    for (let c = 0; c < r; c += 1) aug[r]![c] = aug[c]![r]!;
+  }
+
+  const minPivot = n * MIN_STRIDE_PIVOT_RATIO;
+  for (let col = 0; col < 5; col += 1) {
+    let pivot = col;
+    for (let row = col + 1; row < 5; row += 1) {
+      if (Math.abs(aug[row]![col]!) > Math.abs(aug[pivot]![col]!)) pivot = row;
+    }
+    const pivotVal = aug[pivot]![col]!;
+    if (Math.abs(pivotVal) < minPivot) return undefined;
+    if (pivot !== col) {
+      const swap = aug[col]!;
+      aug[col] = aug[pivot]!;
+      aug[pivot] = swap;
+    }
+    const pivotRow = aug[col]!;
+    for (let row = 0; row < 5; row += 1) {
+      if (row === col) continue;
+      const target = aug[row]!;
+      const factor = target[col]! / pivotVal;
+      for (let k = col; k < 7; k += 1) target[k]! -= factor * pivotRow[k]!;
+    }
+  }
+
+  const midCos = aug[1]![5]! / aug[1]![1]!;
+  const midSin = aug[2]![5]! / aug[2]![2]!;
+  const tiltCos = aug[1]![6]! / aug[1]![1]!;
+  const tiltSin = aug[2]![6]! / aug[2]![2]!;
+  return {
+    mid: { cos: midCos, sin: midSin, rms: Math.hypot(midCos, midSin) / Math.SQRT2, r2: 0 },
+    tilt: { cos: tiltCos, sin: tiltSin, rms: Math.hypot(tiltCos, tiltSin) / Math.SQRT2, r2: 0 },
+  };
 }
 
 /**
@@ -334,16 +481,41 @@ function harmonicRms(
  */
 function sparseSprint(entries: readonly TimedValue[]): { frequencyHz: number; r2: number } | undefined {
   if (entries.length < MIN_SPRINT_SAMPLES) return undefined;
-  const intervals = entries.slice(1).map((entry, i) => entry.t - entries[i]!.t);
+  const intervals: number[] = [];
+  let maxInterval = 0;
+  for (let i = 1; i < entries.length; i += 1) {
+    const gap = entries[i]!.t - entries[i - 1]!.t;
+    intervals.push(gap);
+    if (gap > maxInterval) maxInterval = gap;
+  }
   const spanMs = entries[entries.length - 1]!.t - entries[0]!.t;
   const typicalMs = median(intervals);
   if (spanMs < MIN_SPRINT_SPAN_MS || typicalMs <= SPARSE_INTERVAL_MS) return undefined;
-  if (Math.max(...intervals) > MAX_CAMERA_HITCH_MS) return undefined;
+  if (maxInterval > MAX_CAMERA_HITCH_MS) return undefined;
   const maxHz = Math.min(1000 / MIN_PERIOD_MS, (MAX_CYCLES_PER_FRAME * 1000) / typicalMs);
+  if (maxHz < MIN_SPRINT_HZ) return undefined;
+
   let best: { frequencyHz: number; r2: number } | undefined;
-  for (let frequencyHz = MIN_SPRINT_HZ; frequencyHz <= maxHz; frequencyHz += SPRINT_SEARCH_STEP_HZ) {
-    const r2 = harmonicFit(entries, frequencyHz)?.r2 ?? 0;
-    if (r2 >= MIN_SPRINT_FIT_R2 && r2 > (best?.r2 ?? 0)) best = { frequencyHz, r2 };
+  const refine = (lowHz: number, highHz: number) => {
+    const startHz = Math.max(MIN_SPRINT_HZ, lowHz);
+    const endHz = Math.min(maxHz, highHz);
+    for (let hz = startHz; hz <= endHz + 1e-9; hz += SPRINT_SEARCH_STEP_HZ) {
+      const r2 = harmonicFit(entries, 0, hz)?.r2 ?? 0;
+      if (r2 >= MIN_SPRINT_FIT_R2 && r2 > (best?.r2 ?? 0)) best = { frequencyHz: hz, r2 };
+    }
+  };
+
+  // Coarse scan finds candidate main lobes (width ~1/spanMs > 0.65 Hz) before fine refinement.
+  let refinedUntil = MIN_SPRINT_HZ - SPRINT_SEARCH_STEP_HZ;
+  for (let hz = MIN_SPRINT_HZ; hz <= maxHz + 1e-9; hz += SPRINT_COARSE_STEP_HZ) {
+    const probe = Math.min(hz, maxHz);
+    const r2 = harmonicFit(entries, 0, probe)?.r2 ?? 0;
+    if (r2 >= SPRINT_COARSE_MIN_R2) {
+      const low = Math.max(refinedUntil + SPRINT_SEARCH_STEP_HZ, probe - SPRINT_COARSE_STEP_HZ);
+      const high = Math.min(maxHz, probe + SPRINT_COARSE_STEP_HZ);
+      refine(low, high);
+      refinedUntil = Math.max(refinedUntil, high);
+    }
   }
   return best;
 }
@@ -369,16 +541,24 @@ const ZERO_EVIDENCE: Evidence = {
  */
 export class ContinuousSpeedEstimator {
   private verticalHistory: TimedValue[] = [];
+  private tiltHistory: TimedValue[] = [];
+  private headHistory: TimedValue[] = [];
+  private hipHistory: TimedValue[] = [];
+  private kneeHistory: TimedValue[] = [];
   private verticalVelocityHistory: TimedValue[] = [];
   private armHistory: TimedValue[] = [];
   private verticalBaseline?: number;
+  private headBaseline?: number;
+  private hipBaseline?: number;
   private previousVertical?: number;
   private lastSampleAt?: number;
   private lastOutputAt?: number;
   private suspendedEvidence?: Evidence;
   private suspensionStartedAtMs?: number;
   private lastRun?: { evidence: Evidence; atMs: number };
+  private lastKneeCorroborated?: { atMs: number; frequencyHz: number; periodicity01: number };
   private jumpHold?: { evidence: Evidence; untilMs: number; lastStrideAtMs: number; landedAtMs?: number };
+  private kneeJumpBridge?: { afterMs: number; untilMs: number };
   private frequencyMemory?: { frequencyHz: number; periodicity01: number; notAfterMs: number };
   private smoothedSpeedMps = 0;
 
@@ -400,9 +580,12 @@ export class ContinuousSpeedEstimator {
       this.suspensionStartedAtMs ??= nowMs;
       // A bridge that collapses in flight ends the hold with it: the tracker saw the follow-up
       // hop's edge (or ran out of grounded support) and withdrew the assumed pace, so the
-      // remembered speed stops pretending the run continues.
-      if (options.bridgeWithdrawn) {
+      // remembered speed stops pretending the run continues. Only act when a hold or suspension
+      // is already active so dropping a non-bridged walk cadence on the first jump frame does
+      // not cancel a fresh jump hold.
+      if (options.bridgeWithdrawn && (this.suspendedEvidence !== undefined || this.jumpHold !== undefined)) {
         this.jumpHold = undefined;
+        this.kneeJumpBridge = undefined;
         this.suspendedEvidence = ZERO_EVIDENCE;
         this.frequencyMemory = undefined;
       }
@@ -417,22 +600,38 @@ export class ContinuousSpeedEstimator {
             lastStrideAtMs: options.groundedStrideAtMs ?? Number.NEGATIVE_INFINITY,
           };
         } else if (this.jumpHold && nowMs > this.jumpHold.untilMs) this.jumpHold = undefined;
+        const freshKnees =
+          fresh !== undefined &&
+          fresh.speedMps > 0 &&
+          this.lastKneeCorroborated !== undefined &&
+          nowMs - this.lastKneeCorroborated.atMs <= KNEE_JUMP_RECOGNITION_MS;
+        this.kneeJumpBridge = freshKnees ? { afterMs: nowMs, untilMs: nowMs + MAX_KNEE_JUMP_HOLD_MS } : undefined;
         this.suspendedEvidence = fresh ?? this.jumpHold?.evidence ?? ZERO_EVIDENCE;
-        if (this.suspendedEvidence.frequencyHz > 0) {
+        // During takeoff ascent, a whole-body lift can overwrite `lastRun` with a slightly skewed
+        // cadence before the jump is recognized. Keep the last directly knee-corroborated rhythm
+        // in `frequencyMemory` so post-landing knee bridging does not stall near the 120 spm edge.
+        const memorySource = freshKnees ? this.lastKneeCorroborated! : this.suspendedEvidence;
+        if (memorySource.frequencyHz > 0) {
           this.frequencyMemory = {
-            frequencyHz: this.suspendedEvidence.frequencyHz,
-            periodicity01: this.suspendedEvidence.periodicity01,
+            frequencyHz: memorySource.frequencyHz,
+            periodicity01: memorySource.periodicity01,
             notAfterMs: nowMs + FREQUENCY_MEMORY_MS,
           };
         } else {
           this.frequencyMemory = undefined;
         }
-      } else if (this.frequencyMemory && this.suspendedEvidence.frequencyHz > 0) {
-        this.frequencyMemory.notAfterMs = nowMs + FREQUENCY_MEMORY_MS;
+      } else {
+        if (this.frequencyMemory) {
+          this.frequencyMemory.notAfterMs = nowMs + FREQUENCY_MEMORY_MS;
+        }
+        if (this.kneeJumpBridge) this.kneeJumpBridge.afterMs = nowMs;
       }
       const bridging =
         nowMs - this.suspensionStartedAtMs <= MAX_JUMP_BRIDGE_MS && (!this.jumpHold || nowMs <= this.jumpHold.untilMs);
-      if (!bridging) this.frequencyMemory = undefined;
+      if (!bridging) {
+        this.frequencyMemory = undefined;
+        this.kneeJumpBridge = undefined;
+      }
       evidence = bridging ? this.suspendedEvidence : ZERO_EVIDENCE;
     } else {
       this.suspendedEvidence = undefined;
@@ -442,7 +641,16 @@ export class ContinuousSpeedEstimator {
       // alive to care; without one it is just an ordinary cadence.
       const staleBridgeCadence = this.jumpHold !== undefined && options.groundedSteps !== true;
       const measured = this.measure(nowMs, options.corroborated, !staleBridgeCadence);
-      if (measured.covered && measured.frequencyMeasured) this.lastRun = { evidence: measured, atMs: nowMs };
+      if (measured.covered && measured.frequencyMeasured && !measured.kneeBridged) {
+        this.lastRun = { evidence: measured, atMs: nowMs };
+        if (measured.kneeCorroborated && measured.frequencyHz > 0) {
+          this.lastKneeCorroborated = {
+            atMs: nowMs,
+            frequencyHz: measured.frequencyHz,
+            periodicity01: measured.periodicity01,
+          };
+        }
+      }
       // While the tracker bridges a landed run it publishes its assumed pace, not a measurement —
       // that presence only keeps the pre-landing speed standing. The hold ends when fresh cadence
       // returns: a real measurement from this channel, or a measured (never 'assumed') cadence
@@ -451,21 +659,36 @@ export class ContinuousSpeedEstimator {
       // stale. Those same strides re-arm the bounded timeout while the knee window refills; a
       // landing that turns out to be a stop, or a follow-up hop, simply lets it lapse.
       const freshCadenceOffered =
-        (measured.covered && measured.frequencyMeasured && measured.confidence01 > 0) ||
-        (options.groundedSteps === true &&
-          options.corroborated !== undefined &&
-          options.corroborated.source !== 'assumed' &&
-          options.corroborated.cadenceSpm > 0 &&
-          options.corroborated.confidence01 > 0);
+        measured.covered &&
+        ((measured.frequencyMeasured && !measured.kneeBridged && measured.confidence01 > 0) ||
+          (options.groundedSteps === true &&
+            options.corroborated !== undefined &&
+            options.corroborated.source !== 'assumed' &&
+            options.corroborated.cadenceSpm > 0 &&
+            options.corroborated.confidence01 > 0));
       if (this.jumpHold) {
         this.jumpHold.landedAtMs ??= nowMs;
+        const nominalQuiet = rms(this.verticalHistory, nowMs, POST_LANDING_SETTLE_MS, true) < DISPLACEMENT_GATE_START;
+        const memoryCycleMs =
+          this.frequencyMemory && this.frequencyMemory.frequencyHz > 0
+            ? 2000 / this.frequencyMemory.frequencyHz
+            : KNEE_MAX_CYCLE_MS;
+        const activeKneeResume =
+          measured.kneeCorroborated ||
+          measured.kneeBridged ||
+          (this.kneeJumpBridge !== undefined && this.canBridgeKneeGap(nowMs, memoryCycleMs));
         const postLandingQuiet =
           !options.corroborated &&
           nowMs - this.jumpHold.landedAtMs >= POST_LANDING_SETTLE_MS &&
-          rms(this.verticalHistory, nowMs, POST_LANDING_SETTLE_MS, true) < DISPLACEMENT_GATE_START;
-        if (freshCadenceOffered || options.bridgeWithdrawn || postLandingQuiet || nowMs > this.jumpHold.untilMs)
+          nominalQuiet &&
+          !activeKneeResume;
+        if (freshCadenceOffered || options.bridgeWithdrawn || postLandingQuiet || nowMs > this.jumpHold.untilMs) {
           this.jumpHold = undefined;
-        else if (
+          if (postLandingQuiet && this.kneeJumpBridge) {
+            this.kneeJumpBridge = undefined;
+            this.frequencyMemory = undefined;
+          }
+        } else if (
           options.groundedStrideAtMs !== undefined &&
           options.groundedStrideAtMs > this.jumpHold.lastStrideAtMs
         ) {
@@ -473,6 +696,7 @@ export class ContinuousSpeedEstimator {
           this.jumpHold.untilMs = nowMs + MAX_JUMP_HOLD_MS;
         }
       }
+      if (this.kneeJumpBridge && nowMs > this.kneeJumpBridge.untilMs) this.kneeJumpBridge = undefined;
       evidence = this.jumpHold?.evidence ?? measured;
     }
 
@@ -509,8 +733,15 @@ export class ContinuousSpeedEstimator {
   /** Drops already-ingested ascent frames when a jump is recognized slightly after takeoff. */
   discardSince(startMs: number): void {
     this.verticalHistory = this.verticalHistory.filter((entry) => entry.t < startMs);
+    this.tiltHistory = this.tiltHistory.filter((entry) => entry.t < startMs);
+    this.headHistory = this.headHistory.filter((entry) => entry.t < startMs);
+    this.hipHistory = this.hipHistory.filter((entry) => entry.t < startMs);
+    this.kneeHistory = this.kneeHistory.filter((entry) => entry.t < startMs);
     this.verticalVelocityHistory = this.verticalVelocityHistory.filter((entry) => entry.t < startMs);
     this.armHistory = this.armHistory.filter((entry) => entry.t < startMs);
+    const tail = this.verticalHistory[this.verticalHistory.length - 1];
+    this.previousVertical = tail?.value;
+    this.lastSampleAt = tail?.t;
   }
 
   private ingest(sample: TorsoVerticalSample, nowMs: number): void {
@@ -519,19 +750,34 @@ export class ContinuousSpeedEstimator {
     const baseline = this.verticalBaseline ?? midpoint;
     const vertical = (midpoint - baseline) / width;
     const dtMs = this.lastSampleAt === undefined ? 0 : nowMs - this.lastSampleAt;
+    const follow =
+      dtMs > 0 ? 1 - Math.exp(-Math.min(dtMs, MAX_BASELINE_STEP_MS) / 1000 / BASELINE_TAU_S) : 0;
 
     if (this.verticalBaseline === undefined) this.verticalBaseline = midpoint;
-    else if (dtMs > 0) {
-      const baselineDtS = Math.min(dtMs, MAX_BASELINE_STEP_MS) / 1000;
-      const follow = 1 - Math.exp(-baselineDtS / BASELINE_TAU_S);
-      this.verticalBaseline += (midpoint - this.verticalBaseline) * follow;
-    }
+    else if (follow > 0) this.verticalBaseline += (midpoint - this.verticalBaseline) * follow;
 
     this.verticalHistory.push({ t: nowMs, value: vertical });
+    this.tiltHistory.push({ t: nowMs, value: (sample.shoulders.left - sample.shoulders.right) / (2 * width) });
     if (this.previousVertical !== undefined && dtMs > 0 && dtMs <= MAX_DERIVATIVE_GAP_MS) {
       this.verticalVelocityHistory.push({ t: nowMs, value: (vertical - this.previousVertical) / (dtMs / 1000) });
     }
     this.previousVertical = vertical;
+
+    if (Number.isFinite(sample.shoulders.head)) {
+      const headBase = this.headBaseline ?? sample.shoulders.head;
+      this.headHistory.push({ t: nowMs, value: (sample.shoulders.head - headBase) / width });
+      if (this.headBaseline === undefined) this.headBaseline = sample.shoulders.head;
+      else if (follow > 0) this.headBaseline += (sample.shoulders.head - this.headBaseline) * follow;
+    }
+    if (Number.isFinite(sample.shoulders.hips)) {
+      const hipBase = this.hipBaseline ?? sample.shoulders.hips;
+      this.hipHistory.push({ t: nowMs, value: (sample.shoulders.hips - hipBase) / width });
+      if (this.hipBaseline === undefined) this.hipBaseline = sample.shoulders.hips;
+      else if (follow > 0) this.hipBaseline += (sample.shoulders.hips - this.hipBaseline) * follow;
+    }
+    if (Number.isFinite(sample.shoulders.kneeDelta)) {
+      this.kneeHistory.push({ t: nowMs, value: sample.shoulders.kneeDelta / width });
+    }
 
     const arm =
       Number.isFinite(sample.shoulders.leftWrist) && Number.isFinite(sample.shoulders.rightWrist)
@@ -543,6 +789,10 @@ export class ContinuousSpeedEstimator {
 
   private measure(nowMs: number, corroborated?: CorroboratedCadence, cadenceBackedBySteps = true): Measurement {
     trim(this.verticalHistory, nowMs, HISTORY_MS);
+    trim(this.tiltHistory, nowMs, HISTORY_MS);
+    trim(this.headHistory, nowMs, HISTORY_MS);
+    trim(this.hipHistory, nowMs, HISTORY_MS);
+    trim(this.kneeHistory, nowMs, KNEE_WINDOW_MS);
     trim(this.verticalVelocityHistory, nowMs, VELOCITY_WINDOW_MS);
     trim(this.armHistory, nowMs, HISTORY_MS);
 
@@ -558,8 +808,9 @@ export class ContinuousSpeedEstimator {
       maxLagMs: MAX_PERIOD_MS,
       minTrough: -0.2,
       minR1: 0.2,
-      minR2: 0.38,
-      minHalf: 0.38,
+      // Relaxed from 0.58/0.55 for noisy webcam runs, kept high enough that 10 fps aperiodic wobble stays < 2 m/s.
+      minR2: 0.48,
+      minHalf: 0.48,
       checkStationarity: true,
     });
     const sprint = sparseSprint(this.verticalHistory);
@@ -600,34 +851,46 @@ export class ContinuousSpeedEstimator {
     const verticalEnergyRms = rms(this.verticalHistory, nowMs, Math.min(energyWindowMs, 1000), true);
     const shoulderQuiet = verticalEnergyRms < DISPLACEMENT_GATE_FULL;
     const shoulderAperiodicVeto = verticalEnergyRms >= APERIODIC_VETO_RMS_SW;
-    const corroboration =
+    const hasCorroboratedCadence =
       corroboratedHz > 0 && (shoulderFrequencyHz > 0 ? cadenceAgrees || shoulderQuiet : !shoulderAperiodicVeto);
     // When corroboration wins over a faint disagreeing fit, the corroborated cadence — not the
     // subharmonic artifact — is the step rate.
-    const shoulderAdopted = shoulderFrequencyHz > 0 && (!corroboration || cadenceAgrees);
-    const frequencyHz = shoulderAdopted ? shoulderFrequencyHz : corroboration ? corroboratedHz : 0;
+    const shoulderAdopted = shoulderFrequencyHz > 0 && (!hasCorroboratedCadence || cadenceAgrees);
+    const frequencyHz = shoulderAdopted ? shoulderFrequencyHz : hasCorroboratedCadence ? corroboratedHz : 0;
 
     const verticalVelocityRms = rms(this.verticalVelocityHistory, nowMs, VELOCITY_WINDOW_MS, false);
     const harmonicWindowMs =
       frequencyHz > 0
         ? Math.max(MIN_HARMONIC_WINDOW_MS, Math.min(MAX_HARMONIC_WINDOW_MS, 1000 / frequencyHz))
         : MIN_HARMONIC_WINDOW_MS;
-    const amplitudeRms = harmonicRms(this.verticalHistory, nowMs, harmonicWindowMs, frequencyHz);
-    const verticalAmplitudeRms = amplitudeRms ?? 0;
+    let hitchMs = 0;
+    for (let i = this.verticalHistory.length - 1; i > 0 && nowMs - this.verticalHistory[i]!.t <= harmonicWindowMs; i -= 1) {
+      const gapMs = this.verticalHistory[i]!.t - this.verticalHistory[i - 1]!.t;
+      if (gapMs > MAX_DERIVATIVE_GAP_MS && gapMs <= MAX_CAMERA_HITCH_MS) hitchMs = Math.max(hitchMs, gapMs);
+    }
+    const reachMs = harmonicWindowMs + hitchMs;
+    const originMs = nowMs - reachMs / 2;
+    const shoulderFit = harmonicWindowFit(this.verticalHistory, nowMs, harmonicWindowMs, frequencyHz, reachMs, originMs);
+    const verticalAmplitudeRms = shoulderFit?.rms ?? 0;
+    const torso =
+      shoulderAdopted && shoulderFit
+        ? this.corroborateBounce(shoulderFit, nowMs, harmonicWindowMs, frequencyHz, reachMs, originMs)
+        : NO_KNEE_CORROBORATION;
     const armAmplitudeRms = rms(this.armHistory, nowMs, Math.max(harmonicWindowMs, 600), true);
+    const corroboratedConfidence = hasCorroboratedCadence ? (corroborated?.confidence01 ?? 0) : 0;
     const periodicity01 = shoulderAdopted
       ? measuredFrequencyHz
         ? clamp01(sprint?.r2 ?? periodicity.regularity)
         : clamp01(memory?.periodicity01 ?? 0)
-      : corroboration
-        ? (corroborated?.confidence01 ?? 0)
-        : 0;
+      : corroboratedConfidence;
     const displacementGate = shoulderAdopted
-      ? smoothstep(DISPLACEMENT_GATE_START, DISPLACEMENT_GATE_FULL, verticalAmplitudeRms)
+      ? smoothstep(DISPLACEMENT_GATE_START, DISPLACEMENT_GATE_FULL, verticalAmplitudeRms) * torso.factor
       : 0;
+    const effectiveCorroboration =
+      shoulderAdopted && shoulderFit && !shoulderQuiet ? corroboratedConfidence * torso.factor : corroboratedConfidence;
     const gate =
       smoothstep(PERIODICITY_GATE_START, PERIODICITY_GATE_FULL, periodicity01) *
-      Math.max(displacementGate, corroboration ? (corroborated?.confidence01 ?? 0) : 0);
+      Math.max(displacementGate, effectiveCorroboration);
     const coherentVerticalVelocityRms =
       shoulderAdopted && frequencyHz > 0 ? 2 * Math.PI * frequencyHz * verticalAmplitudeRms : 0;
     const { speedMps, stepLengthM, effort01 } = virtualSpeedMps({
@@ -641,36 +904,192 @@ export class ContinuousSpeedEstimator {
     // A corroboration-supplied cadence is still a real measurement: it seeds jump holds so a
     // knee-only run keeps its speed through the flight, exactly like a shoulder-measured one —
     // even when the remembered frequency is echoing the same cadence back.
-    const fromCorroboration = corroboration && !shoulderAdopted;
+    const fromCorroboration = hasCorroboratedCadence && !shoulderAdopted;
+    const kneeBridged = torso.kneeBridged && displacementGate > effectiveCorroboration;
     return {
       frequencyHz,
-      frequencyMeasured: measuredFrequencyHz > 0 || corroboration,
+      frequencyMeasured: measuredFrequencyHz > 0 || hasCorroboratedCadence,
       periodicity01,
       verticalVelocityRms,
       coherentVerticalVelocityRms,
       accelerationRms,
       intensity01: clamp01(accelerationRms / INTENSITY_FULL_ACCELERATION),
-      movementAmplitudeRms: verticalAmplitudeRms,
+      movementAmplitudeRms: shoulderAdopted
+        ? verticalAmplitudeRms *
+          (shoulderFit && !shoulderQuiet ? torso.factor : Math.max(torso.factor, corroboratedConfidence))
+        : 0,
       speedMps,
       stepLengthM,
       effort01,
       confidence01: gate,
-      covered: amplitudeRms !== undefined || fromCorroboration,
+      covered: shoulderFit !== undefined || fromCorroboration,
+      kneeCorroborated: torso.kneeCorroborated,
+      kneeBridged,
     };
+  }
+
+  /**
+   * Separates whole-torso bounce from standing arm swings that hoist the shoulders under a steady
+   * head or hips. Accepts compatible alternating-knee running when head and hips stay quiet, and
+   * falls back to left/right shoulder symmetry when neither auxiliary landmark is visible.
+   */
+  private corroborateBounce(
+    shoulderFit: HarmonicFit,
+    nowMs: number,
+    windowMs: number,
+    frequencyHz: number,
+    reachMs: number,
+    originMs: number,
+  ): Corroboration {
+    const headFit = harmonicWindowFit(this.headHistory, nowMs, windowMs, frequencyHz, reachMs, originMs);
+    const hipFit = harmonicWindowFit(this.hipHistory, nowMs, windowMs, frequencyHz, reachMs, originMs);
+    if (headFit || hipFit) {
+      const best = Math.max(
+        headFit ? inPhaseProjection(headFit, shoulderFit) : 0,
+        hipFit ? inPhaseProjection(hipFit, shoulderFit) : 0,
+      );
+      const torsoFactor = smoothstep(CORROBORATION_GATE_START, CORROBORATION_GATE_FULL, best);
+      if (torsoFactor >= 1) return { factor: 1, kneeCorroborated: false, kneeBridged: false };
+      const knee = this.kneeCorroboration(nowMs, frequencyHz);
+      if (knee.factor > torsoFactor) return knee;
+      return { factor: torsoFactor, kneeCorroborated: false, kneeBridged: false };
+    }
+    const knee = this.kneeCorroboration(nowMs, frequencyHz);
+    if (knee.factor > 0) return knee;
+    const separated = fitStepWithoutStride(this.verticalHistory, this.tiltHistory, nowMs, frequencyHz);
+    const fallbackTilt = separated
+      ? undefined
+      : harmonicWindowFit(this.tiltHistory, nowMs, windowMs, frequencyHz, reachMs, originMs);
+    if (!separated && !fallbackTilt) return { factor: 1, kneeCorroborated: false, kneeBridged: false };
+    const mid = separated ? separated.mid : shoulderFit;
+    const tilt = separated ? separated.tilt : fallbackTilt!;
+    const leftCos = mid.cos + tilt.cos;
+    const leftSin = mid.sin + tilt.sin;
+    const rightCos = mid.cos - tilt.cos;
+    const rightSin = mid.sin - tilt.sin;
+    const leftProj = inPhaseProjection({ cos: leftCos, sin: leftSin, rms: Math.hypot(leftCos, leftSin) / Math.SQRT2, r2: 0 }, mid);
+    const rightProj = inPhaseProjection({ cos: rightCos, sin: rightSin, rms: Math.hypot(rightCos, rightSin) / Math.SQRT2, r2: 0 }, mid);
+    const maxProj = Math.max(leftProj, rightProj);
+    if (maxProj <= 1e-6) return NO_KNEE_CORROBORATION;
+    return {
+      factor: smoothstep(SHOULDER_BALANCE_START, SHOULDER_BALANCE_FULL, Math.min(leftProj, rightProj) / maxProj),
+      kneeCorroborated: false,
+      kneeBridged: false,
+    };
+  }
+
+  private kneeCorroboration(nowMs: number, frequencyHz: number): Corroboration {
+    if (frequencyHz <= 0) return NO_KNEE_CORROBORATION;
+    const expectedCycleMs = 2000 / frequencyHz;
+    if (expectedCycleMs < KNEE_MIN_CYCLE_MS - 1e-6 || expectedCycleMs > KNEE_CYCLE_GATE_END_MS) {
+      return NO_KNEE_CORROBORATION;
+    }
+    const cycleGate = smoothstep(KNEE_CYCLE_GATE_END_MS, KNEE_MAX_CYCLE_MS, expectedCycleMs);
+    const latest = this.kneeHistory[this.kneeHistory.length - 1];
+    if (!latest || nowMs - latest.t > KNEE_DROPOUT_MS) {
+      this.kneeJumpBridge = undefined;
+      return NO_KNEE_CORROBORATION;
+    }
+    if (
+      this.kneeHistory.length >= MIN_HARMONIC_SAMPLES &&
+      rms(this.kneeHistory, nowMs, 1000, true) >= KNEE_MIN_SPREAD_SW &&
+      rms(this.kneeHistory, nowMs, KNEE_RECENT_MS, true) >= KNEE_QUIET_SPREAD_SW
+    ) {
+      const period = analyzePeriodicity(this.kneeHistory, KNEE_SEARCH_MIN_CYCLE_MS, KNEE_SEARCH_MAX_CYCLE_MS, {
+        windowMs: KNEE_WINDOW_MS,
+        minSpanMs: KNEE_MIN_SPAN_MS,
+        maxGapMs: KNEE_DROPOUT_MS,
+        maxLagMs: KNEE_SEARCH_MAX_CYCLE_MS,
+        minTrough: -0.35,
+        minR1: 0.55,
+        checkStationarity: false,
+      });
+      if (period.periodic && period.periodMs > 0) {
+        const kneeStepHz = 2000 / period.periodMs;
+        if (Math.abs(kneeStepHz - frequencyHz) / frequencyHz <= KNEE_CADENCE_TOLERANCE) {
+          return { factor: cycleGate, kneeCorroborated: true, kneeBridged: false };
+        }
+        return NO_KNEE_CORROBORATION;
+      }
+    }
+    if (this.canBridgeKneeGap(nowMs, expectedCycleMs)) {
+      return { factor: cycleGate, kneeCorroborated: false, kneeBridged: true };
+    }
+    return NO_KNEE_CORROBORATION;
+  }
+
+  /** Bridges only the recognized jump suspension gap while post-landing knees stay active and refill. */
+  private canBridgeKneeGap(nowMs: number, expectedCycleMs: number): boolean {
+    const bridge = this.kneeJumpBridge;
+    if (!bridge) return false;
+    if (nowMs > bridge.untilMs) {
+      this.kneeJumpBridge = undefined;
+      return false;
+    }
+    const lastIndex = this.kneeHistory.length - 1;
+    const latest = this.kneeHistory[lastIndex]!;
+    if (latest.t <= bridge.afterMs) {
+      if (nowMs - bridge.afterMs > KNEE_DROPOUT_MS) this.kneeJumpBridge = undefined;
+      return false;
+    }
+    let first = lastIndex;
+    while (first > 0 && this.kneeHistory[first - 1]!.t > bridge.afterMs) {
+      if (this.kneeHistory[first]!.t - this.kneeHistory[first - 1]!.t > KNEE_DROPOUT_MS) {
+        this.kneeJumpBridge = undefined;
+        return false;
+      }
+      first -= 1;
+    }
+    const firstPost = this.kneeHistory[first]!;
+    if (firstPost.t - bridge.afterMs > KNEE_DROPOUT_MS) {
+      this.kneeJumpBridge = undefined;
+      return false;
+    }
+    const postSpanMs = latest.t - firstPost.t;
+    const requiredSpanMs = Math.min(KNEE_WINDOW_MS, Math.max(KNEE_MIN_SPAN_MS, expectedCycleMs * 1.55) + 100);
+    if (postSpanMs >= requiredSpanMs) {
+      this.kneeJumpBridge = undefined;
+      return false;
+    }
+    if (lastIndex - first + 1 < 2) return false;
+    const recentCentered = rms(this.kneeHistory, nowMs, KNEE_RECENT_MS, true, bridge.afterMs);
+    if (postSpanMs < KNEE_RECENT_MS) {
+      return (
+        recentCentered >= KNEE_QUIET_SPREAD_SW ||
+        rms(this.kneeHistory, nowMs, KNEE_RECENT_MS, false, bridge.afterMs) >= KNEE_MIN_SPREAD_SW
+      );
+    }
+    if (recentCentered < KNEE_QUIET_SPREAD_SW) {
+      this.kneeJumpBridge = undefined;
+      return false;
+    }
+    if (postSpanMs >= 1000 && rms(this.kneeHistory, nowMs, 1000, true, bridge.afterMs) < KNEE_MIN_SPREAD_SW) {
+      this.kneeJumpBridge = undefined;
+      return false;
+    }
+    return true;
   }
 
   reset(): void {
     this.verticalHistory = [];
+    this.tiltHistory = [];
+    this.headHistory = [];
+    this.hipHistory = [];
+    this.kneeHistory = [];
     this.verticalVelocityHistory = [];
     this.armHistory = [];
     this.verticalBaseline = undefined;
+    this.headBaseline = undefined;
+    this.hipBaseline = undefined;
     this.previousVertical = undefined;
     this.lastSampleAt = undefined;
     this.lastOutputAt = undefined;
     this.suspendedEvidence = undefined;
     this.suspensionStartedAtMs = undefined;
     this.lastRun = undefined;
+    this.lastKneeCorroborated = undefined;
     this.jumpHold = undefined;
+    this.kneeJumpBridge = undefined;
     this.frequencyMemory = undefined;
     this.smoothedSpeedMps = 0;
   }

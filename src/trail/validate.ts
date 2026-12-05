@@ -91,18 +91,26 @@ export function validateTrail(map: TrailMap, runtime?: RuntimeStats): Check[] {
   );
 
   // Only the lining counts: a wall inside the road must not pass because the rock is high above it.
-  const lining = new Mesh(buildTunnel(map).inner, new MeshBasicMaterial({ side: DoubleSide }));
+  const tunnel = buildTunnel(map);
+  const liningMaterial = new MeshBasicMaterial({ side: DoubleSide });
+  const lining = new Mesh(tunnel.inner, liningMaterial);
   const ray = new Raycaster();
   const up = new Vector3(0, 1, 0);
   const origin = new Vector3();
   const zone = ZONES.find((z) => z.id === 'tunnel')!;
   let clearance = Infinity;
-  for (let s = zone.from + 0.5; s < zone.to - 0.5; s += 1) {
-    for (const lane of [-ROAD_HALF, -1.5, 0, 1.5, ROAD_HALF]) {
-      ray.set(map.place(s, lane, origin).add(new Vector3(0, 0.01, 0)), up);
-      const hit = ray.intersectObject(lining, false)[0];
-      clearance = Math.min(clearance, hit ? hit.distance + 0.01 : 0);
+  try {
+    for (let s = zone.from + 0.5; s < zone.to - 0.5; s += 1) {
+      for (const lane of [-ROAD_HALF, -1.5, 0, 1.5, ROAD_HALF]) {
+        ray.set(map.place(s, lane, origin).add(new Vector3(0, 0.01, 0)), up);
+        const hit = ray.intersectObject(lining, false)[0];
+        clearance = Math.min(clearance, hit ? hit.distance + 0.01 : 0);
+      }
     }
+  } finally {
+    tunnel.inner.dispose();
+    tunnel.rock.dispose();
+    liningMaterial.dispose();
   }
   checks.push(check('f', 'Folga do túnel >= 4,8 m', clearance >= 4.8, `folga mín. ${clearance.toFixed(2)} m (0 = sem teto)`));
 

@@ -2,7 +2,8 @@
 
 Pesquisa sobre o algoritmo proposto de oito componentes (normalização, filtro passa-banda,
 autocorrelação, freio por RMS, fórmula de velocidade, aceleração RMS, optical flow de ROI e
-dinâmica assimétrica). Documento de pesquisa; nenhum código de produção foi escrito.
+dinâmica assimétrica). Documento histórico de pesquisa; a implementação em produção posterior está
+em `src/detector/continuousSpeed.ts`.
 
 **Convenção de evidência**: cada afirmação é marcada como
 [primária] (documentação oficial, artigo revisado por pares ou código-fonte),

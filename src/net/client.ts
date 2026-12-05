@@ -1,6 +1,7 @@
 import { decodeState, encodeState, parseState, RELAY_PATH, type RunnerState, type ServerMessage } from './protocol.ts';
 
 export interface NetEvents {
+  welcome?(id: number): void;
   join(id: number): void;
   leave(id: number): void;
   state(id: number, state: RunnerState): void;
@@ -20,21 +21,38 @@ export class NetClient {
     const protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
     this.socket = new WebSocket(`${protocol}//${location.host}${RELAY_PATH}`);
     const join = (id: number) => {
+      if (typeof id !== 'number' || !Number.isFinite(id)) return;
       this.peers.add(id);
       events.join(id);
     };
     this.socket.addEventListener('message', (event) => {
-      const message = JSON.parse(String(event.data)) as ServerMessage;
+      let raw: unknown;
+      try {
+        raw = JSON.parse(String(event.data));
+      } catch {
+        return;
+      }
+      if (!raw || typeof raw !== 'object') return;
+      const message = raw as Partial<ServerMessage>;
       if (message.t === 'welcome') {
+        if (typeof message.id !== 'number' || !Array.isArray(message.peers)) return;
         this.id = message.id;
         message.peers.forEach(join);
-      } else if (message.t === 'join') join(message.id);
-      else if (message.t === 'leave') {
+        events.welcome?.(message.id);
+      } else if (message.t === 'join') {
+        if (typeof message.id === 'number') join(message.id);
+      } else if (message.t === 'leave') {
+        if (typeof message.id !== 'number') return;
         this.peers.delete(message.id);
         events.leave(message.id);
-      } else if (message.t === 'signal') events.signal(message.from, message.signal);
-      else if (message.t === 'finish') events.finish(message.you ? undefined : message.id, message.order);
-      else {
+      } else if (message.t === 'signal') {
+        if (typeof message.from === 'number') events.signal(message.from, message.signal);
+      } else if (message.t === 'finish') {
+        if (typeof message.order !== 'number') return;
+        if (message.you) events.finish(undefined, message.order);
+        else if (typeof message.id === 'number') events.finish(message.id, message.order);
+      } else if (message.t === 'state') {
+        if (typeof message.id !== 'number') return;
         const state = parseState(message.d);
         if (state) events.state(message.id, decodeState(state));
       }

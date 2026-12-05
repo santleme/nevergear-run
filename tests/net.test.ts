@@ -1,11 +1,12 @@
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { PassThrough } from 'node:stream';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { WebSocket } from 'ws';
-import { attachRelay, cleanSignal, deliver, MAX_BACKLOG, sameOrigin } from '../server/relay.ts';
+import { attachRelay, cleanSignal, deliver, MAX_BACKLOG, MAX_PER_SECOND, sameOrigin } from '../server/relay.ts';
 import { CHARACTERS } from '../src/game/characters.ts';
-import { encodeState, packAppearance, parseState, RELAY_PATH, unpackAppearance } from '../src/net/protocol.ts';
+import { NetClient } from '../src/net/client.ts';
+import { encodeState, MAX_PLAYERS, packAppearance, parseState, RELAY_PATH, unpackAppearance } from '../src/net/protocol.ts';
 
 describe('wire format', () => {
   it('round-trips every appearance and survives an unknown one', () => {
@@ -188,5 +189,157 @@ describe('relay', () => {
     expect(await c.next()).toMatchObject({ t: 'finish', id: first.id, order: 2 });
     for (const peer of [a, b, c]) peer.socket.close();
     room.close();
+  });
+
+  it('normalizes local Host headers and rejects userinfo or paths in sameOrigin', () => {
+    expect(sameOrigin({ headers: { host: 'LOCALHOST:5173', origin: 'http://localhost:5173' } })).toBe(true);
+    expect(sameOrigin({ headers: { host: 'localhost:80', origin: 'http://localhost' } })).toBe(true);
+    expect(sameOrigin({ headers: { host: 'localhost:443', origin: 'https://localhost' } })).toBe(true);
+    expect(sameOrigin({ headers: { host: 'localhost/evil', origin: 'http://localhost' } })).toBe(false);
+    expect(sameOrigin({ headers: { host: 'user@localhost:5173', origin: 'http://localhost:5173' } })).toBe(false);
+  });
+
+  it('ignores self-signals and resets finish numbering once everyone restarts or leaves', async () => {
+    const room = createServer();
+    attachRelay(room);
+    await new Promise<void>((resolve) => room.listen(0, '127.0.0.1', resolve));
+    const at = `ws://127.0.0.1:${(room.address() as AddressInfo).port}${RELAY_PATH}`;
+
+    const a = connect(undefined, at);
+    const first = await a.next();
+    const b = connect(undefined, at);
+    const second = await b.next();
+    await a.next();
+
+    // Self-signal is dropped; a subsequent valid state arrives first.
+    a.socket.send(JSON.stringify({ to: first.id, signal: { connectionId: 'self', type: 'offer', sdp: 'v=0' } }));
+    b.socket.send('[1300,0,3,0,1,1]');
+    expect(await b.next()).toEqual({ t: 'finish', id: second.id, order: 1, you: true });
+    expect(await a.next()).toEqual({ t: 'finish', id: second.id, order: 1, you: false });
+    expect(await a.next()).toMatchObject({ t: 'state', id: second.id });
+
+    // Once the only finisher restarts (`finished = 0`), the next race starts back at 1st place.
+    b.socket.send('[0,0,0,0,1,0]');
+    expect(await a.next()).toMatchObject({ t: 'state', id: second.id });
+    a.socket.send('[1300,0,3,0,1,1]');
+    expect(await a.next()).toEqual({ t: 'finish', id: first.id, order: 1, you: true });
+    expect(await b.next()).toEqual({ t: 'finish', id: first.id, order: 1, you: false });
+
+    // Disconnecting the remaining finisher also resets finish order to 1.
+    a.socket.close();
+    await b.next(); // state from a
+    await b.next(); // leave for a
+    b.socket.send('[1301,0,3,0,1,1]');
+    expect(await b.next()).toEqual({ t: 'finish', id: second.id, order: 1, you: true });
+
+    b.socket.close();
+    room.close();
+  });
+
+  it('rejects connections beyond MAX_PLAYERS and drops messages over MAX_PER_SECOND', async () => {
+    const room = createServer();
+    attachRelay(room);
+    await new Promise<void>((resolve) => room.listen(0, '127.0.0.1', resolve));
+    const at = `ws://127.0.0.1:${(room.address() as AddressInfo).port}${RELAY_PATH}`;
+
+    const peers = Array.from({ length: MAX_PLAYERS }, () => connect(undefined, at));
+    await Promise.all(peers.map((peer) => peer.next()));
+
+    const extra = new WebSocket(at);
+    const rejected = await new Promise<boolean>((resolve) => {
+      extra.once('open', () => resolve(false));
+      extra.once('error', () => resolve(true));
+      extra.once('close', () => resolve(true));
+    });
+    expect(rejected).toBe(true);
+
+    // Flood from peer 0 and count forwarded state messages observed by peer 1.
+    const received: number[] = [];
+    peers[1]!.socket.on('message', (raw) => {
+      const parsed = JSON.parse(String(raw)) as { t?: string; d?: number[] };
+      if (parsed.t === 'state' && parsed.d) received.push(parsed.d[0]!);
+    });
+    for (let i = 0; i < MAX_PER_SECOND + 25; i += 1) {
+      peers[0]!.socket.send(`[${i},0,1,0,0,0]`);
+    }
+    await new Promise((r) => setTimeout(r, 100));
+    expect(received.length).toBeLessThanOrEqual(MAX_PER_SECOND);
+
+    peers.forEach((peer) => peer.socket.close());
+    room.close();
+  });
+});
+
+describe('NetClient', () => {
+  class FakeSocket extends EventTarget {
+    static readonly OPEN = 1;
+    static last?: FakeSocket;
+    readyState = FakeSocket.OPEN;
+    sent: string[] = [];
+    closed = false;
+    readonly url: string;
+    constructor(url: string) {
+      super();
+      this.url = url;
+      FakeSocket.last = this;
+    }
+    send(payload: string) {
+      this.sent.push(payload);
+    }
+    close() {
+      this.closed = true;
+      this.readyState = 3;
+      this.dispatchEvent(new Event('close'));
+    }
+    emitMessage(data: string) {
+      this.dispatchEvent(new MessageEvent('message', { data }));
+    }
+  }
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('ignores malformed payloads, populates peers before welcome, and cleans up on close', () => {
+    vi.stubGlobal('location', { protocol: 'https:', host: 'localhost:5173' });
+    vi.stubGlobal('WebSocket', FakeSocket);
+    const log: unknown[] = [];
+    const client = new NetClient({
+      welcome: (id) => log.push(['welcome', id, client.peerCount]),
+      join: (id) => log.push(['join', id]),
+      leave: (id) => log.push(['leave', id]),
+      state: (id, state) => log.push(['state', id, state.s]),
+      signal: (from, signal) => log.push(['signal', from, signal]),
+      finish: (id, order) => log.push(['finish', id, order]),
+      closed: () => log.push(['closed']),
+    });
+    const socket = FakeSocket.last!;
+    expect(socket.url).toBe(`wss://localhost:5173${RELAY_PATH}`);
+
+    // Garbage, non-objects, unknown message types, and malformed finishes do not throw or leak.
+    for (const bad of ['{broken', 'null', '42', '{"t":"unknown","id":2,"d":[1,0,1,0,0,0]}', '{"t":"finish","order":1}']) {
+      socket.emitMessage(bad);
+    }
+    expect(log).toEqual([]);
+
+    socket.emitMessage(JSON.stringify({ t: 'welcome', id: 7, peers: [2, 3] }));
+    socket.emitMessage(JSON.stringify({ t: 'state', id: 2, d: [42, 0, 3, 0, 0, 0] }));
+    socket.emitMessage(JSON.stringify({ t: 'finish', id: 7, order: 1, you: true }));
+    socket.emitMessage(JSON.stringify({ t: 'finish', id: 2, order: 2, you: false }));
+    socket.close();
+
+    expect(client.id).toBe(7);
+    expect(client.peerCount).toBe(0);
+    expect(log).toEqual([
+      ['join', 2],
+      ['join', 3],
+      ['welcome', 7, 2],
+      ['state', 2, 42],
+      ['finish', undefined, 1],
+      ['finish', 2, 2],
+      ['leave', 2],
+      ['leave', 3],
+      ['closed'],
+    ]);
   });
 });
