@@ -67,6 +67,9 @@ const CORROBORATION_GATE_FULL = 0.62;
 const CORROBORATION_MIN_COS_PHASE = 0.5;
 const SHOULDER_BALANCE_START = 0.25;
 const SHOULDER_BALANCE_FULL = 0.5;
+const MIN_STRIDE_FIT_SAMPLES = 6;
+const MIN_STRIDE_WINDOW_MS = 800;
+const MIN_STRIDE_PIVOT_RATIO = 0.01;
 
 interface HarmonicFit {
   cos: number;
@@ -232,6 +235,86 @@ function inPhaseProjection(aux: HarmonicFit, ref: HarmonicFit): number {
 }
 
 /**
+ * Fits `[1, cos(ωt), sin(ωt), cos(ωt/2), sin(ωt/2)]` jointly to shoulder midpoint and half-tilt
+ * `(left - right) / 2` over a stride-length window so opposing half-frequency shoulder roll cannot
+ * leak into the step-frequency bounce comparison, even with uneven camera timestamps.
+ */
+function fitStepWithoutStride(
+  midEntries: readonly TimedValue[],
+  tiltEntries: readonly TimedValue[],
+  nowMs: number,
+  frequencyHz: number,
+): { mid: HarmonicFit; tilt: HarmonicFit } | undefined {
+  if (frequencyHz <= 0 || midEntries.length !== tiltEntries.length) return undefined;
+  const stridePeriodMs = 2000 / frequencyHz;
+  const windowMs = Math.min(HISTORY_MS, Math.max(stridePeriodMs, MIN_STRIDE_WINDOW_MS));
+  const start = windowStartIndex(midEntries, nowMs, windowMs);
+  const n = midEntries.length - start;
+  if (n < MIN_STRIDE_FIT_SAMPLES) return undefined;
+  const spanMs = midEntries[midEntries.length - 1]!.t - midEntries[start]!.t;
+  if (spanMs < Math.min(windowMs * 0.75, stridePeriodMs * 0.75)) return undefined;
+
+  const originMs = (midEntries[start]!.t + midEntries[midEntries.length - 1]!.t) / 2;
+  const omega = (2 * Math.PI * frequencyHz) / 1000;
+  const halfOmega = omega * 0.5;
+  const aug = Array.from({ length: 5 }, () => new Float64Array(7));
+  const basis = new Float64Array(5);
+  basis[0] = 1;
+  for (let i = start; i < midEntries.length; i += 1) {
+    const dt = midEntries[i]!.t - originMs;
+    const stepPhase = omega * dt;
+    const stridePhase = halfOmega * dt;
+    basis[1] = Math.cos(stepPhase);
+    basis[2] = Math.sin(stepPhase);
+    basis[3] = Math.cos(stridePhase);
+    basis[4] = Math.sin(stridePhase);
+    const midVal = midEntries[i]!.value;
+    const tiltVal = tiltEntries[i]!.value;
+    for (let r = 0; r < 5; r += 1) {
+      const row = aug[r]!;
+      const br = basis[r]!;
+      for (let c = r; c < 5; c += 1) row[c]! += br * basis[c]!;
+      row[5]! += br * midVal;
+      row[6]! += br * tiltVal;
+    }
+  }
+  for (let r = 1; r < 5; r += 1) {
+    for (let c = 0; c < r; c += 1) aug[r]![c] = aug[c]![r]!;
+  }
+
+  const minPivot = n * MIN_STRIDE_PIVOT_RATIO;
+  for (let col = 0; col < 5; col += 1) {
+    let pivot = col;
+    for (let row = col + 1; row < 5; row += 1) {
+      if (Math.abs(aug[row]![col]!) > Math.abs(aug[pivot]![col]!)) pivot = row;
+    }
+    const pivotVal = aug[pivot]![col]!;
+    if (Math.abs(pivotVal) < minPivot) return undefined;
+    if (pivot !== col) {
+      const swap = aug[col]!;
+      aug[col] = aug[pivot]!;
+      aug[pivot] = swap;
+    }
+    const pivotRow = aug[col]!;
+    for (let row = 0; row < 5; row += 1) {
+      if (row === col) continue;
+      const target = aug[row]!;
+      const factor = target[col]! / pivotVal;
+      for (let k = col; k < 7; k += 1) target[k]! -= factor * pivotRow[k]!;
+    }
+  }
+
+  const midCos = aug[1]![5]! / aug[1]![1]!;
+  const midSin = aug[2]![5]! / aug[2]![2]!;
+  const tiltCos = aug[1]![6]! / aug[1]![1]!;
+  const tiltSin = aug[2]![6]! / aug[2]![2]!;
+  return {
+    mid: { cos: midCos, sin: midSin, rms: Math.hypot(midCos, midSin) / Math.SQRT2, r2: 0 },
+    tilt: { cos: tiltCos, sin: tiltSin, rms: Math.hypot(tiltCos, tiltSin) / Math.SQRT2, r2: 0 },
+  };
+}
+
+/**
  * A sprint on a slow camera, fitted to the observed timestamps: a single sinusoid has to explain
  * the whole history, so every cycle in it repeats. Silent on faster cameras.
  */
@@ -295,8 +378,7 @@ const ZERO_EVIDENCE: Evidence = {
  */
 export class ContinuousSpeedEstimator {
   private verticalHistory: TimedValue[] = [];
-  private leftHistory: TimedValue[] = [];
-  private rightHistory: TimedValue[] = [];
+  private tiltHistory: TimedValue[] = [];
   private headHistory: TimedValue[] = [];
   private hipHistory: TimedValue[] = [];
   private verticalVelocityHistory: TimedValue[] = [];
@@ -387,8 +469,7 @@ export class ContinuousSpeedEstimator {
   /** Drops already-ingested ascent frames when a jump is recognized slightly after takeoff. */
   discardSince(startMs: number): void {
     this.verticalHistory = this.verticalHistory.filter((entry) => entry.t < startMs);
-    this.leftHistory = this.leftHistory.filter((entry) => entry.t < startMs);
-    this.rightHistory = this.rightHistory.filter((entry) => entry.t < startMs);
+    this.tiltHistory = this.tiltHistory.filter((entry) => entry.t < startMs);
     this.headHistory = this.headHistory.filter((entry) => entry.t < startMs);
     this.hipHistory = this.hipHistory.filter((entry) => entry.t < startMs);
     this.verticalVelocityHistory = this.verticalVelocityHistory.filter((entry) => entry.t < startMs);
@@ -411,8 +492,7 @@ export class ContinuousSpeedEstimator {
     else if (follow > 0) this.verticalBaseline += (midpoint - this.verticalBaseline) * follow;
 
     this.verticalHistory.push({ t: nowMs, value: vertical });
-    this.leftHistory.push({ t: nowMs, value: (sample.shoulders.left - baseline) / width });
-    this.rightHistory.push({ t: nowMs, value: (sample.shoulders.right - baseline) / width });
+    this.tiltHistory.push({ t: nowMs, value: (sample.shoulders.left - sample.shoulders.right) / (2 * width) });
     if (this.previousVertical !== undefined && dtMs > 0 && dtMs <= MAX_DERIVATIVE_GAP_MS) {
       this.verticalVelocityHistory.push({ t: nowMs, value: (vertical - this.previousVertical) / (dtMs / 1000) });
     }
@@ -441,8 +521,7 @@ export class ContinuousSpeedEstimator {
 
   private measure(nowMs: number): Measurement {
     trim(this.verticalHistory, nowMs, HISTORY_MS);
-    trim(this.leftHistory, nowMs, HISTORY_MS);
-    trim(this.rightHistory, nowMs, HISTORY_MS);
+    trim(this.tiltHistory, nowMs, HISTORY_MS);
     trim(this.headHistory, nowMs, HISTORY_MS);
     trim(this.hipHistory, nowMs, HISTORY_MS);
     trim(this.verticalVelocityHistory, nowMs, VELOCITY_WINDOW_MS);
@@ -540,11 +619,15 @@ export class ContinuousSpeedEstimator {
       );
       return smoothstep(CORROBORATION_GATE_START, CORROBORATION_GATE_FULL, best);
     }
-    const leftFit = harmonicWindowFit(this.leftHistory, nowMs, windowMs, frequencyHz, reachMs, originMs);
-    const rightFit = harmonicWindowFit(this.rightHistory, nowMs, windowMs, frequencyHz, reachMs, originMs);
-    if (!leftFit || !rightFit) return 1;
-    const leftProj = inPhaseProjection(leftFit, shoulderFit);
-    const rightProj = inPhaseProjection(rightFit, shoulderFit);
+    const separated = fitStepWithoutStride(this.verticalHistory, this.tiltHistory, nowMs, frequencyHz);
+    if (!separated) return 1;
+    const { mid, tilt } = separated;
+    const leftCos = mid.cos + tilt.cos;
+    const leftSin = mid.sin + tilt.sin;
+    const rightCos = mid.cos - tilt.cos;
+    const rightSin = mid.sin - tilt.sin;
+    const leftProj = inPhaseProjection({ cos: leftCos, sin: leftSin, rms: Math.hypot(leftCos, leftSin) / Math.SQRT2, r2: 0 }, mid);
+    const rightProj = inPhaseProjection({ cos: rightCos, sin: rightSin, rms: Math.hypot(rightCos, rightSin) / Math.SQRT2, r2: 0 }, mid);
     const maxProj = Math.max(leftProj, rightProj);
     if (maxProj <= 1e-6) return 0;
     return smoothstep(SHOULDER_BALANCE_START, SHOULDER_BALANCE_FULL, Math.min(leftProj, rightProj) / maxProj);
@@ -552,8 +635,7 @@ export class ContinuousSpeedEstimator {
 
   reset(): void {
     this.verticalHistory = [];
-    this.leftHistory = [];
-    this.rightHistory = [];
+    this.tiltHistory = [];
     this.headHistory = [];
     this.hipHistory = [];
     this.verticalVelocityHistory = [];
