@@ -5,12 +5,14 @@ let clock = 0;
 beforeEach(() => void vi.spyOn(performance, 'now').mockImplementation(() => clock));
 afterEach(() => void vi.restoreAllMocks());
 
-function rig(frame: (now: number) => void = () => {}) {
+function rig(frame: (now: number) => void = () => {}, error?: (err: unknown) => void) {
   const pending = new Map<number, (now: number) => void>();
   let handle = 0;
   let endings = 0;
   const video = {
     readyState: 4,
+    videoWidth: 1280,
+    videoHeight: 720,
     requestVideoFrameCallback: (callback: (now: number) => void) => (pending.set(++handle, callback), handle),
     cancelVideoFrameCallback: (id: number) => void pending.delete(id),
   };
@@ -18,6 +20,7 @@ function rig(frame: (now: number) => void = () => {}) {
   const feed = watchCamera(video as unknown as HTMLVideoElement, track as MediaStreamTrack, {
     frame,
     ended: () => void (endings += 1),
+    ...(error ? { error } : {}),
   });
   const deliver = (now: number) => {
     clock = now;
@@ -69,5 +72,41 @@ describe('camera feed', () => {
     track.dispatchEvent(new Event('ended'));
     expect(endings()).toBe(1);
     expect(pending.size).toBe(0);
+  });
+
+  it('skips zero-sized decoded frames', () => {
+    const seen: number[] = [];
+    const { video, deliver } = rig((now) => void seen.push(now));
+    video.videoWidth = 0;
+    deliver(10);
+    video.videoWidth = 1280;
+    video.videoHeight = 0;
+    deliver(20);
+    video.videoHeight = 720;
+    deliver(30);
+    expect(seen).toEqual([30]);
+  });
+
+  it('enforces strictly increasing frame timestamps', () => {
+    const seen: number[] = [];
+    const { deliver } = rig((now) => void seen.push(now));
+    deliver(100);
+    deliver(100);
+    deliver(95);
+    deliver(105);
+    expect(seen).toEqual([100, 101, 102, 105]);
+  });
+
+  it('routes thrown frame errors to on.error without marking the frame measured', () => {
+    const errors: unknown[] = [];
+    const { feed, deliver } = rig(
+      () => {
+        throw new Error('boom');
+      },
+      (err) => void errors.push(err),
+    );
+    deliver(50);
+    expect(errors).toHaveLength(1);
+    expect(feed.stale(51)).toBe(true);
   });
 });

@@ -1,3 +1,4 @@
+import { isFinitePoint, landmarkConfidence } from '../detector/math.ts';
 import type { Point3 } from '../detector/types.ts';
 
 const HOLD_MS = 600;
@@ -12,12 +13,17 @@ export class ArmsUp {
   update(landmarks: readonly Point3[], now: number): boolean {
     const nose = landmarks[NOSE];
     const up =
-      nose !== undefined &&
+      isFinitePoint(nose) &&
+      landmarkConfidence(nose) >= VISIBLE &&
       WRISTS.every((i) => {
         const wrist = landmarks[i];
-        return wrist !== undefined && (wrist.visibility ?? 0) >= VISIBLE && wrist.y < nose.y;
+        return isFinitePoint(wrist) && landmarkConfidence(wrist) >= VISIBLE && wrist.y < nose.y;
       });
     this.since = up ? (this.since ?? now) : undefined;
     return this.since !== undefined && now - this.since >= HOLD_MS;
+  }
+
+  reset(): void {
+    this.since = undefined;
   }
 }
