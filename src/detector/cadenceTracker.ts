@@ -30,11 +30,15 @@ interface CadenceEvidence {
   somatic: boolean;
   /** How long whole-body evidence has persisted, bridging only sub-stride evidence holes. */
   somaticForMs: number;
+  /** Grounded strides measured since the last jump — the steps that keep a landing bridge alive. */
+  stridesSinceJump: boolean;
+  /** Timestamp of the most recent grounded stride evidence, independent of the `stridesSinceJump` latch. */
+  lastGroundedStrideAtMs: number;
   lastStepAtMs: number;
   lastStrideAtMs: number;
 }
 
-type CadenceMeasurementSource = 'none' | 'assumed' | 'stride' | 'periodic' | 'knee' | 'walk' | 'arm' | 'fused';
+export type CadenceMeasurementSource = 'none' | 'assumed' | 'stride' | 'periodic' | 'knee' | 'walk' | 'arm' | 'fused';
 
 export interface CadenceResult {
   cadenceSpm: number;
@@ -59,6 +63,10 @@ const MAX_WALK_SPM = 130;
 /**
  * Steps/min to game speed, interpolated. Anchors follow the CADENCE-Adults studies (100 steps/min is a
  * moderate walk; walking turns into running around 135-140). Those were measured moving forward, not in place.
+ * The curve now runs to 320 spm — the fastest cadence this tracker can measure — instead of saturating
+ * at 200 spm, so turning the feet over faster keeps reading as faster. The walk/run anchors are
+ * unchanged; the sprint end is rescaled (200 spm reads 0.82, not a maximal 1.0) to leave headroom
+ * for the sprint it previously tied with.
  */
 /**
  * A jolt when the player starts moving their arms can fool the bounce verdict for a frame or two
@@ -135,7 +143,10 @@ const SPEED_BY_CADENCE = [
   [40, 0.1],
   [100, 0.3],
   [137.5, 0.55],
-  [200, 1],
+  [180, 0.75],
+  [220, 0.88],
+  [270, 0.96],
+  [320, 1],
 ] as const;
 /** After a jump the knee window needs about this long to show its rhythm again. */
 const JUMP_BRIDGE_MS = 1600;
@@ -223,6 +234,8 @@ export class CadenceTracker {
   private bridgeJump = false;
   /** Whether strides were measured since the last jump. */
   private stridesSinceJump = false;
+  /** Timestamp of the most recent grounded stride evidence. */
+  private lastGroundedStrideAt = Number.NEGATIVE_INFINITY;
   /** Frames since the last jump with one knee, or the other, clearly higher. */
   private kneeUp = 0;
   private kneeDown = 0;
@@ -285,10 +298,13 @@ export class CadenceTracker {
     // count — neither late-descent frames after AIRBORNE_MS nor ascent frames before takeoff.
     if (sample && grounded && nowMs < this.bridgeUntil) {
       const lead = sample.shoulders.kneeDelta / sample.shoulders.width;
+      const kneeActive = lead >= KNEE_MIN_SPREAD_SW || lead <= -KNEE_MIN_SPREAD_SW;
       if (lead >= KNEE_MIN_SPREAD_SW) this.kneeUp += 1;
       else if (lead <= -KNEE_MIN_SPREAD_SW) this.kneeDown += 1;
-      if (this.kneeUp && this.kneeDown && this.kneeUp + this.kneeDown >= BRIDGE_KNEE_FRAMES)
+      if (this.kneeUp && this.kneeDown && this.kneeUp + this.kneeDown >= BRIDGE_KNEE_FRAMES) {
         this.stridesSinceJump = true;
+        if (kneeActive) this.lastGroundedStrideAt = nowMs;
+      }
     }
     if (sample && !suspend) {
       const t = sample.timestampMs;
@@ -433,7 +449,10 @@ export class CadenceTracker {
     // Mask lateral evidence on missing frames without resetting the hysteresis latch so a brief
     // dropout while sway stays between entry and exit thresholds cannot lose a steady run.
     const lateralEvidence = Boolean(sample) && !suspend && this.lateralActive;
-    if ((bounceCandidate && grounded) || kneeRunning || glidingRun) this.stridesSinceJump = true;
+    if ((bounceCandidate && grounded) || kneeRunning || glidingRun) {
+      this.stridesSinceJump = true;
+      this.lastGroundedStrideAt = nowMs;
+    }
     if (kneeRunning || glidingRun) this.bridgeUntil = Number.NEGATIVE_INFINITY;
     else if (nowMs < this.bridgeUntil) this.moving = true;
     const activeRun = this.moving || kneeRunning || glidingRun;
@@ -496,6 +515,8 @@ export class CadenceTracker {
       lateral: lateralEvidence,
       somatic: activeRun,
       somaticForMs,
+      stridesSinceJump: this.stridesSinceJump,
+      lastGroundedStrideAtMs: this.lastGroundedStrideAt,
       lastStepAtMs: this.lastStepAt,
       lastStrideAtMs: this.lastStrideAt,
     };
@@ -585,6 +606,7 @@ export class CadenceTracker {
     this.suspended = this.ranBeforeJump = this.lastStepWitnessed = false;
     this.lastRunSpm = this.paceBeforeJump = 0;
     this.bridgeJump = this.stridesSinceJump = false;
+    this.lastGroundedStrideAt = Number.NEGATIVE_INFINITY;
     this.kneeUp = this.kneeDown = 0;
     this.bridgeUntil = Number.NEGATIVE_INFINITY;
   }

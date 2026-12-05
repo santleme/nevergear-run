@@ -41,6 +41,70 @@ describe('jump in a run seen only in the knees', () => {
     expect(after.filter((r) => r.locomotion.gait !== 'run').map((r) => r.time)).toEqual([]);
   });
 
+  it('shows a running speed beside the ~150 spm knee cadence', () => {
+    // The shoulders stay flat the whole run: without corroborated cadence the HUD read 0.0 m/s
+    // next to 150 steps/min.
+    const settled = drive((t) => kneeRunWithJump(t), 9000).filter((r) => r.time > 3000 && r.time < 4800);
+    expect(settled.every((r) => r.locomotion.cadenceSpm > 100)).toBe(true);
+    expect(settled.every((r) => r.continuous.smoothedSpeedMps > 0.5)).toBe(true);
+  });
+
+  it('shows running speed when faint shoulder sway repeats once per step pair', () => {
+    // A sub-cadence shoulder oscillation too faint to open the displacement gate must not veto
+    // the measured knee cadence.
+    const settled = drive((t) => {
+      const lift = 0.12 * Math.sin((2 * Math.PI * t) / 800);
+      const base = pose(t, { kneeLeft: Math.max(0, lift), kneeRight: Math.max(0, -lift) });
+      const sway = 0.004 * 0.14 * Math.sin((2 * Math.PI * t) / 800);
+      return { ...base, landmarks: base.landmarks.map((p) => ({ ...p, y: p.y + 0.1 - sway })) };
+    }, 9000).filter((r) => r.time > 3000);
+    expect(settled.every((r) => r.locomotion.cadenceSpm > 100)).toBe(true);
+    expect(settled.every((r) => r.continuous.smoothedSpeedMps > 0.5)).toBe(true);
+  });
+
+  it('keeps running speed during a knee run with mild irregular shoulder wobble, while still vetoing strong jolts', () => {
+    const width = 0.14 * (1280 / 720);
+    const wobble = drive((t) => {
+      const lift = 0.12 * Math.sin((2 * Math.PI * t) / 800);
+      const base = pose(t, { kneeLeft: Math.max(0, lift), kneeRight: Math.max(0, -lift) });
+      const irregular =
+        0.012 * width * 0.66 * (Math.sin((2 * Math.PI * t) / 473) + Math.sin((2 * Math.PI * t) / 289));
+      return { ...base, landmarks: base.landmarks.map((p) => ({ ...p, y: p.y + 0.1 - irregular })) };
+    }, 4800).filter((r) => r.time > 3000);
+    expect(wobble.every((r) => r.locomotion.cadenceSpm > 100)).toBe(true);
+    expect(wobble.every((r) => r.continuous.smoothedSpeedMps > 1)).toBe(true);
+
+    let state = 1;
+    const jolts = drive((t) => {
+      const lift = 0.12 * Math.sin((2 * Math.PI * t) / 800);
+      const base = pose(t, { kneeLeft: Math.max(0, lift), kneeRight: Math.max(0, -lift) });
+      state = (state * 48271) % 2147483647;
+      const jolt = 0.25 * width * (state / 2147483647 - 0.5);
+      return { ...base, landmarks: base.landmarks.map((p) => ({ ...p, y: p.y + 0.1 - jolt })) };
+    }, 4800).filter((r) => r.time > 3000);
+    expect(jolts.every((r) => r.continuous.smoothedSpeedMps < 0.2)).toBe(true);
+  });
+
+  it('carries the run speed over the landing while the knee window refills', () => {
+    // The tracker's bridge publishes an assumed pace after landing: the pre-jump speed must
+    // stand until the knee rhythm is measured again — no confidence dip to ~0.4 m/s.
+    const results = drive((t) => kneeRunWithJump(t), 9000);
+    const landing = results.filter((r) => r.time >= 5500 && r.time <= 7500);
+    expect(landing.every((r) => r.continuous.smoothedSpeedMps > 1)).toBe(true);
+  });
+
+  it('still brakes when the runner lands and stays at rest', () => {
+    const results = drive((t) => kneeRunWithJump(t, 5000), 12_000);
+    expect(results.filter((r) => r.time > 9000).every((r) => r.continuous.smoothedSpeedMps < 0.2)).toBe(true);
+  });
+
+  it('brakes when the runner takes a couple of steps after landing and then stops', () => {
+    const results = drive((t) => kneeRunWithJump(t, 5800), 9000);
+    const at7326 = results.find((r) => r.time === 7326)!;
+    expect(at7326.continuous.speedMps).toBe(0);
+    expect(at7326.continuous.smoothedSpeedMps).toBeLessThan(0.3);
+  });
+
   it('still stops when the legs rest after the landing', () => {
     const results = drive((t) => kneeRunWithJump(t, 5000), 12_000);
     expect(results.filter((r) => r.time > 9000).every((r) => r.controls.sprintSpeed01 === 0)).toBe(true);
@@ -58,6 +122,11 @@ describe('a run followed by hops', () => {
     }, 18_000);
     expect(results.flatMap((r) => r.events).filter((e) => e.type === 'jump').length).toBeGreaterThan(5);
     expect(results.filter((r) => r.time > 9000 && r.controls.sprintSpeed01 > 0).map((r) => r.time)).toEqual([]);
+    // Successive hops without grounded steps collapse the bridge: no cadence, no held speed.
+    const secondHopCollapsed = results.find((r) => r.time >= 5800 && r.time <= 6300 && r.locomotion.cadenceSpm === 0);
+    expect(secondHopCollapsed).toBeDefined();
+    expect(secondHopCollapsed!.continuous.speedMps).toBe(0);
+    expect(results.filter((r) => r.time > 9000 && r.continuous.smoothedSpeedMps > 0.2).map((r) => r.time)).toEqual([]);
   });
 
   it('does not hand the pace from before a jump to a later run', () => {
@@ -96,6 +165,8 @@ describe('jumps in a knee run under imperfect conditions', () => {
       return t === dropped ? { ...frame, landmarks: [], worldLandmarks: [] } : frame;
     }, 9000);
     expect(results.filter((r) => r.time > 4000 && r.controls.sprintSpeed01 === 0).map((r) => r.time)).toEqual([]);
+    const landing = results.filter((r) => r.time >= 5500 && r.time <= 7500);
+    expect(landing.every((r) => r.continuous.smoothedSpeedMps > 1)).toBe(true);
   });
 
   it.each([
@@ -178,6 +249,12 @@ describe('rapid hops, airborne knee switches, and post-jump sprint pace', () => 
       return { ...base, landmarks: base.landmarks.map((p) => ({ ...p, y: p.y + 0.1 - rise })) };
     }, 18_000);
     expect(results.flatMap((r) => r.events).filter((e) => e.type === 'jump').length).toBeGreaterThan(10);
+    const firstJumpAt = results.find((r) => r.events.some((e) => e.type === 'jump'))!.time;
+    const secondHopCollapsed = results.find(
+      (r) => r.time > firstJumpAt && r.time < firstJumpAt + 700 && r.locomotion.cadenceSpm === 0,
+    );
+    expect(secondHopCollapsed).toBeDefined();
+    expect(secondHopCollapsed!.continuous.speedMps).toBe(0);
     expect(results.filter((r) => r.time > 10_000 && r.controls.sprintSpeed01 > 0)).toEqual([]);
   });
 
@@ -224,5 +301,28 @@ describe('rapid hops, airborne knee switches, and post-jump sprint pace', () => 
     expect(results.some((r) => r.events.some((e) => e.type === 'jump'))).toBe(true);
     const afterJump = results.filter((r) => r.time >= 4000 && r.time <= 5800);
     expect(Math.min(...afterJump.map((r) => r.controls.cadenceSpm))).toBeGreaterThan(185);
+  });
+});
+
+describe('speed ranking through the pipeline', () => {
+  // A run whose cadence both channels see: alternating knees corroborate the shoulder rhythm, so
+  // a sprint with barely any bounce keeps its speed instead of sinking below a slower run.
+  function kneeCorroboratedRun(spm: number, bounceSw: number) {
+    return (t: number) => {
+      const stepMs = 60_000 / spm;
+      const lift = 0.12 * Math.sin((2 * Math.PI * t) / (2 * stepMs));
+      const base = pose(t, { kneeLeft: Math.max(0, lift), kneeRight: Math.max(0, -lift) });
+      const bounce = bounceSw * 0.14 * Math.sin((2 * Math.PI * t) / stepMs);
+      return { ...base, landmarks: base.landmarks.map((p) => ({ ...p, y: p.y + 0.1 - bounce })) };
+    };
+  }
+
+  it('ranks a light-bouncing 288 spm run above a steady 144 spm run', () => {
+    const fast = drive(kneeCorroboratedRun(288, 0.004), 9000).at(-1)!;
+    const slow = drive(kneeCorroboratedRun(144, 0.02), 9000).at(-1)!;
+
+    expect(slow.continuous.smoothedSpeedMps).toBeGreaterThan(1);
+    expect(fast.locomotion.cadenceSpm).toBeGreaterThan(slow.locomotion.cadenceSpm * 1.8);
+    expect(fast.continuous.smoothedSpeedMps).toBeGreaterThan(slow.continuous.smoothedSpeedMps);
   });
 });

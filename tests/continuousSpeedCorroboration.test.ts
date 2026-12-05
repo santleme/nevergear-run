@@ -139,8 +139,9 @@ describe('ContinuousSpeedEstimator torso corroboration', () => {
         smoothedSpeeds.push(continuous.smoothedSpeedMps);
       }
     }
-    expect(Math.min(...rawSpeeds)).toBeGreaterThan(3.0);
-    expect(Math.min(...smoothedSpeeds)).toBeGreaterThan(3.2);
+    // 2.5 Hz (150 spm) sits at ~2.91 m/s under the cadence-led virtualSpeedMps curve.
+    expect(Math.min(...rawSpeeds)).toBeGreaterThan(2.7);
+    expect(Math.min(...smoothedSpeeds)).toBeGreaterThan(2.8);
     expect(Math.max(...smoothedSpeeds) - Math.min(...smoothedSpeeds)).toBeLessThan(0.15);
   });
 
@@ -212,7 +213,7 @@ describe('ContinuousSpeedEstimator torso corroboration', () => {
       if (ms >= 3000) speeds.push(result.continuous.smoothedSpeedMps);
     }
     expect(finalGait).toBe('run');
-    expect(Math.min(...speeds)).toBeGreaterThan(3.5);
+    expect(Math.min(...speeds)).toBeGreaterThan(2.7);
   });
 
   it('rejects arm-only shoulder hoisting when alternating knee cadence does not match', () => {
@@ -265,7 +266,8 @@ describe('ContinuousSpeedEstimator torso corroboration', () => {
         const result = pipeline.update(lowBounceKneePose(ms, frequencyHz));
         if (ms >= 3000) speeds.push(result.continuous.smoothedSpeedMps);
       }
-      expect(Math.min(...speeds)).toBeGreaterThan(3.1);
+      // Cadence-led virtualSpeedMps places 120–130 spm in ~1.94–2.25 m/s.
+      expect(Math.min(...speeds)).toBeGreaterThan(1.8);
       expect(Math.max(...speeds) - Math.min(...speeds)).toBeLessThan(0.1);
     },
   );
@@ -283,7 +285,7 @@ describe('ContinuousSpeedEstimator torso corroboration', () => {
       ms += steps[frame % steps.length]!;
       frame += 1;
     }
-    expect(Math.min(...speeds)).toBeGreaterThan(3.1);
+    expect(Math.min(...speeds)).toBeGreaterThan(1.8);
     expect(Math.max(...speeds) - Math.min(...speeds)).toBeLessThan(0.1);
   });
 
@@ -327,7 +329,7 @@ describe('ContinuousSpeedEstimator torso corroboration', () => {
         }
       }
       expect(jumps).toHaveLength(1);
-      expect(minAfterJump).toBeGreaterThan(2.5);
+      expect(minAfterJump).toBeGreaterThan(spm >= 150 ? 2.6 : 1.9);
       if (spm >= 150) expect(sawRunAfterJump).toBe(true);
     },
   );

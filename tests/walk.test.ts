@@ -43,6 +43,16 @@ describe('walking from the side-to-side weight shift', () => {
     expect(results.flatMap((r) => r.events).filter((event) => event.type === 'step').length).toBeGreaterThan(3);
   });
 
+  it('shows a walking speed beside the cadence while swaying', () => {
+    // HUD consistency: the cadence column already reads ~107 spm for this gait, so the speed
+    // column must not sit at 0 m/s beside it.
+    const results = drive((time) => pose(time, { shiftUserRightSw: sway(time) }));
+    const settled = results.filter((r) => r.time > 3000);
+    expect(settled.every((r) => r.locomotion.cadenceSpm > 80)).toBe(true);
+    expect(settled.every((r) => r.continuous.smoothedSpeedMps > 0.3)).toBe(true);
+    expect(settled.every((r) => r.continuous.smoothedSpeedMps < 2)).toBe(true);
+  });
+
   it('walks faster when the weight shifts faster, without ever reading as running', () => {
     const speedAt = (cycleMs: number) => {
       const last = drive(

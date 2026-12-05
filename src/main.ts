@@ -170,7 +170,7 @@ function setText(id: string, text: string): void {
 function show(snapshot: PoseSnapshot): { pipelineMs: number; drawMs: number } {
   const pipelineStartedAt = performance.now();
   const clean = upsideDown(snapshot) ? { ...snapshot, landmarks: [], worldLandmarks: [] } : snapshot;
-  const { locomotion, controls } = pipeline.update(clean);
+  const { locomotion, controls, continuous } = pipeline.update(clean);
   const pipelineMs = performance.now() - pipelineStartedAt;
   const lost = controls.trackingState === 'lost';
   const state = element('state');
@@ -181,7 +181,7 @@ function show(snapshot: PoseSnapshot): { pipelineMs: number; drawMs: number } {
     'numbers',
     lost
       ? ''
-      : `${Math.round(locomotion.cadenceSpm)} passos/min · intensidade ${Math.round(locomotion.intensity01 * 100)}%`,
+      : `${Math.round(locomotion.cadenceSpm)} passos/min · ${continuous.smoothedSpeedMps.toFixed(1).replace('.', ',')} m/s · intensidade ${Math.round(locomotion.intensity01 * 100)}%`,
   );
   const advice = framingAdvice(clean);
   setText(

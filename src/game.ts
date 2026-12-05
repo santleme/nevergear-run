@@ -1,6 +1,7 @@
 import type { PoseLandmarker } from '@mediapipe/tasks-vision';
 import { Vector3 } from 'three';
 import { framingAdvice, HeadWarning, upsideDown, type FramingAdvice } from './detector/framing.ts';
+import { KneeWalkDetector, walkSpeedFromCadence } from './detector/kneeWalk.ts';
 import type { PoseSnapshot } from './detector/types.ts';
 import { RunPipeline } from './pipeline.ts';
 import { watchCamera } from './vision/cameraFeed.ts';
@@ -24,36 +25,41 @@ const element = <T extends HTMLElement>(id: string) => {
   return found as T;
 };
 
+const optionalElement = <T extends HTMLElement>(id: string) => document.getElementById(id) as T | null;
+
 const canvas = element<HTMLCanvasElement>('trail-canvas');
 const video = element<HTMLVideoElement>('camera-video');
+const cameraOverlay = optionalElement<HTMLCanvasElement>('camera-overlay');
+const walkDebug = optionalElement<HTMLElement>('walk-debug');
 const cameraButton = element<HTMLButtonElement>('camera-button');
-const cameraStatus = element<HTMLElement>('camera-status');
-const assetStatus = element<HTMLElement>('asset-status');
-const gaitStatus = element<HTMLElement>('gait-status');
-const distanceOutput = element<HTMLElement>('distance-output');
-const speedOutput = element<HTMLElement>('speed-output');
-const cadenceOutput = element<HTMLElement>('cadence-output');
-const placeOutput = element<HTMLElement>('place-output');
-const progressBar = element<HTMLElement>('race-progress');
-const finishStatus = element<HTMLElement>('finish-status');
-const zoneOutput = element<HTMLElement>('zone-output');
-const endButton = element<HTMLButtonElement>('end-button');
-const summaryPanel = element<HTMLElement>('summary');
-const summaryMeasured = element<HTMLElement>('summary-measured');
-const summaryEstimated = element<HTMLElement>('summary-estimated');
-const summaryNote = element<HTMLElement>('summary-note');
-const weightInput = element<HTMLInputElement>('weight-input');
-const joinButton = element<HTMLButtonElement>('join-button');
-const micButton = element<HTMLButtonElement>('mic-button');
-const netStatus = element<HTMLElement>('net-status');
-const reportOutput = element<HTMLElement>('report-output');
+const cameraStatus = optionalElement<HTMLElement>('camera-status');
+const assetStatus = optionalElement<HTMLElement>('asset-status');
+const gaitStatus = optionalElement<HTMLElement>('gait-status');
+const distanceOutput = optionalElement<HTMLElement>('distance-output');
+const speedOutput = optionalElement<HTMLElement>('speed-output');
+const cadenceOutput = optionalElement<HTMLElement>('cadence-output');
+const placeOutput = optionalElement<HTMLElement>('place-output');
+const progressBar = optionalElement<HTMLElement>('race-progress');
+const finishStatus = optionalElement<HTMLElement>('finish-status');
+const zoneOutput = optionalElement<HTMLElement>('zone-output');
+const endButton = optionalElement<HTMLButtonElement>('end-button');
+const summaryPanel = optionalElement<HTMLElement>('summary');
+const summaryMeasured = optionalElement<HTMLElement>('summary-measured');
+const summaryEstimated = optionalElement<HTMLElement>('summary-estimated');
+const summaryNote = optionalElement<HTMLElement>('summary-note');
+const weightInput = optionalElement<HTMLInputElement>('weight-input');
+const joinButton = optionalElement<HTMLButtonElement>('join-button');
+const micButton = optionalElement<HTMLButtonElement>('mic-button');
+const netStatus = optionalElement<HTMLElement>('net-status');
+const reportOutput = optionalElement<HTMLElement>('report-output');
 const query = new URLSearchParams(location.search);
 /** `?trailPreview=1` or `?s=250`: look around the map from the real player camera, without a race. */
 const preview = query.has('trailPreview') || query.has('s') || query.has('validate');
-const appearanceForm = element<HTMLFieldSetElement>('appearance-form');
+const appearanceForm = optionalElement<HTMLFieldSetElement>('appearance-form');
 const characterSelect = element<HTMLSelectElement>('character-choice');
 
 const pipeline = new RunPipeline();
+const kneeWalk = new KneeWalkDetector();
 const headWarning = new HeadWarning();
 const ADVICE: Record<FramingAdvice, string> = {
   'no-body': 'Apareça na câmera com os dois ombros',
@@ -64,6 +70,7 @@ const ADVICE: Record<FramingAdvice, string> = {
 };
 const CAMERA_READY_STATUS = 'Câmera ligada · a imagem fica neste dispositivo';
 const MAX_CONSECUTIVE_FRAME_ERRORS = 3;
+const GAME_DECEL_TAU_S = 1.8;
 
 let stage: TrailScene | undefined;
 let pageDisposed = false;
@@ -99,6 +106,7 @@ const NO_PLAYER: RunnerTelemetry = {
   coasting: false,
 };
 let telemetry = NO_PLAYER;
+let coastSpeedMps = 0;
 
 const laneButtons = [...document.querySelectorAll<HTMLButtonElement>('[data-lane]')];
 
@@ -118,16 +126,19 @@ function updateAppearance(): void {
 function showHud(hud: RaceHud, now: number): void {
   if (now - lastHudUpdate < 100) return;
   lastHudUpdate = now;
-  distanceOutput.textContent = Math.floor(hud.distance).toLocaleString('pt-BR');
-  speedOutput.textContent = hud.speed.toFixed(1).replace('.', ',');
-  cadenceOutput.textContent = String(Math.round(hud.cadence));
-  placeOutput.textContent = `${hud.place}º / ${hud.runners}`;
-  zoneOutput.textContent = hud.zone;
-  progressBar.style.transform = `scaleX(${hud.progress01})`;
-  finishStatus.textContent = hud.finished ? 'CHEGADA · corrida concluída' : `${Math.round(hud.progress01 * 100)}% DA PROVA`;
+  if (distanceOutput) distanceOutput.textContent = Math.floor(hud.distance).toLocaleString('pt-BR');
+  if (speedOutput) speedOutput.textContent = hud.speed.toFixed(1).replace('.', ',');
+  if (cadenceOutput) cadenceOutput.textContent = String(Math.round(hud.cadence));
+  if (placeOutput) placeOutput.textContent = `${hud.place}º / ${hud.runners}`;
+  if (zoneOutput) zoneOutput.textContent = hud.zone;
+  if (progressBar) progressBar.style.transform = `scaleX(${hud.progress01})`;
+  if (finishStatus) {
+    finishStatus.textContent = hud.finished ? 'CHEGADA · corrida concluída' : `${Math.round(hud.progress01 * 100)}% DA PROVA`;
+  }
 }
 
 function setStateLabel(): void {
+  if (!gaitStatus) return;
   if (manualRun) {
     gaitStatus.textContent = 'PRÉVIA DE CORRIDA';
     gaitStatus.dataset.gait = 'run';
@@ -144,7 +155,53 @@ function setStateLabel(): void {
 }
 
 function setCameraStatus(text: string): void {
-  if (cameraStatus.textContent !== text) cameraStatus.textContent = text;
+  if (cameraStatus && cameraStatus.textContent !== text) cameraStatus.textContent = text;
+}
+
+function setWalkDebug(text: string, title = ''): void {
+  if (!walkDebug) return;
+  if (walkDebug.textContent !== text) walkDebug.textContent = text;
+  if (walkDebug.title !== title) walkDebug.title = title;
+}
+
+function drawCameraOverlay(landmarks: PoseSnapshot['landmarks']): void {
+  if (!cameraOverlay) return;
+  const w = cameraOverlay.clientWidth || 220;
+  const h = cameraOverlay.clientHeight || 124;
+  if (cameraOverlay.width !== w || cameraOverlay.height !== h) {
+    cameraOverlay.width = w;
+    cameraOverlay.height = h;
+  }
+  const ctx = cameraOverlay.getContext('2d');
+  if (!ctx) return;
+  ctx.clearRect(0, 0, w, h);
+  if (!landmarks.length) return;
+
+  const drawSegment = (aIdx: number, bIdx: number, color: string) => {
+    const a = landmarks[aIdx];
+    const b = landmarks[bIdx];
+    if (!a || !b || (a.visibility ?? 1) < 0.4 || (b.visibility ?? 1) < 0.4) return;
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(a.x * w, a.y * h);
+    ctx.lineTo(b.x * w, b.y * h);
+    ctx.stroke();
+  };
+
+  drawSegment(11, 12, '#7ee081');
+  drawSegment(11, 13, '#d6ee79');
+  drawSegment(12, 14, '#d6ee79');
+
+  for (const idx of [11, 12, 13, 14, 25, 26, 27, 28]) {
+    const p = landmarks[idx];
+    if (!p) continue;
+    const ok = (p.visibility ?? 1) >= 0.4;
+    ctx.fillStyle = ok ? (idx <= 14 ? '#d6ee79' : '#7ee081') : 'rgba(255,140,80,0.45)';
+    ctx.beginPath();
+    ctx.arc(p.x * w, p.y * h, ok ? 3.5 : 2.5, 0, Math.PI * 2);
+    ctx.fill();
+  }
 }
 
 function handleSnapshot(now: number): void {
@@ -161,7 +218,18 @@ function handleSnapshot(now: number): void {
     frameHeight: video.videoHeight,
   };
   const clean = upsideDown(snapshot) ? { ...snapshot, landmarks: [], worldLandmarks: [] } : snapshot;
+  drawCameraOverlay(clean.landmarks);
   const run = pipeline.update(clean);
+  const aspect = clean.frameWidth > 0 && clean.frameHeight > 0 ? clean.frameHeight / clean.frameWidth : 1;
+  const walkReading = kneeWalk.update(clean.landmarks, now, clean.worldLandmarks, aspect);
+  const walkSpm = walkReading.walking
+    ? walkReading.cadenceSpm
+    : run.locomotion.gait === 'walk'
+      ? run.locomotion.cadenceSpm
+      : 0;
+  const walkSpeedMps = walkSpeedFromCadence(walkSpm);
+  const speedMps = Math.max(run.continuous.smoothedSpeedMps, walkSpeedMps);
+  const gait = walkReading.walking && run.locomotion.gait === 'still' ? 'walk' : run.locomotion.gait;
   armsUp = arms.update(clean.landmarks, now);
   const advice = framingAdvice(clean);
   setCameraStatus(
@@ -171,14 +239,34 @@ function handleSnapshot(now: number): void {
         ? ADVICE[advice]
         : CAMERA_READY_STATUS,
   );
+  const cadenceSpm = run.continuous.periodicity01 >= 0.3 ? run.continuous.cadenceSpm : walkSpm;
   telemetry = {
-    gait: run.locomotion.gait,
-    cadenceSpm: run.continuous.periodicity01 >= 0.3 ? run.continuous.cadenceSpm : 0,
+    gait,
+    cadenceSpm,
     speed01: run.controls.sprintSpeed01,
-    speedMps: run.continuous.smoothedSpeedMps,
+    speedMps,
     trackingState: run.controls.trackingState,
     coasting: run.locomotion.coasting,
   };
+  if (walkDebug) {
+    const pts = [
+      walkReading.visiblePoints.shoulders ? 'O' : '',
+      walkReading.visiblePoints.elbows ? 'B' : '',
+      walkReading.visiblePoints.knees ? 'J' : '',
+      walkReading.visiblePoints.ankles ? 'T' : '',
+    ]
+      .filter(Boolean)
+      .join('');
+    const ch =
+      run.continuous.smoothedSpeedMps > walkSpeedMps && run.continuous.smoothedSpeedMps >= 1
+        ? 'corrida'
+        : walkReading.walking
+          ? walkReading.channel
+          : run.locomotion.gait === 'walk'
+            ? 'balanço'
+            : 'parado';
+    setWalkDebug(`${gait.toUpperCase()} (${ch}) · ${Math.round(cadenceSpm)} spm · [${pts || 'sem pontos'}]`);
+  }
   setStateLabel();
 }
 
@@ -188,19 +276,23 @@ function dropStaleReading(now: number): void {
   telemetry = NO_PLAYER;
   armsUp = false;
   arms.reset();
+  kneeWalk.reset();
   headWarning.reset();
   setStateLabel();
 }
 
 async function startCamera(): Promise<void> {
   if (typeof video.requestVideoFrameCallback !== 'function') {
-    setCameraStatus('Seu navegador não suporta requestVideoFrameCallback.');
+    const message = 'Seu navegador não suporta requestVideoFrameCallback.';
+    setCameraStatus(message);
+    setWalkDebug(message, message);
     return;
   }
   const token = ++cameraStartToken;
   cameraPending = true;
   cameraButton.disabled = true;
   setCameraStatus('Pedindo acesso à câmera…');
+  setWalkDebug('Pedindo câmera…');
   let nextStream: MediaStream | undefined;
   let nextLandmarker: PoseLandmarker | undefined;
   try {
@@ -225,6 +317,7 @@ async function startCamera(): Promise<void> {
     // An `ended` that fired while the model loaded will not fire again.
     if (!track || track.readyState === 'ended') throw new Error('a câmera foi desconectada');
     pipeline.reset();
+    kneeWalk.reset();
     arms.reset();
     headWarning.reset();
     consecutiveFrameErrors = 0;
@@ -236,12 +329,17 @@ async function startCamera(): Promise<void> {
       ended: () => {
         stopCamera();
         setCameraStatus('A câmera foi desconectada · ligue novamente para continuar');
+        setWalkDebug('Câmera desconectada · tente novamente');
+        cameraButton.textContent = 'Tentar câmera novamente';
       },
       error: (error) => {
         consecutiveFrameErrors += 1;
         if (consecutiveFrameErrors < MAX_CONSECUTIVE_FRAME_ERRORS) return;
+        const message = `A detecção parou: ${error instanceof Error ? error.message : error}`;
         stopCamera();
-        setCameraStatus(`A detecção parou: ${error instanceof Error ? error.message : error}`);
+        setCameraStatus(message);
+        setWalkDebug(message, message);
+        cameraButton.textContent = 'Tentar câmera novamente';
       },
     });
     cameraOn = true;
@@ -262,10 +360,13 @@ async function startCamera(): Promise<void> {
     cameraOn = false;
     armsUp = false;
     arms.reset();
+    kneeWalk.reset();
     headWarning.reset();
     if (token !== cameraStartToken) return;
-    cameraButton.textContent = 'Ligar câmera';
-    setCameraStatus(`Não foi possível ligar a câmera: ${error instanceof Error ? error.message : error}`);
+    const message = `Não foi possível ligar a câmera: ${error instanceof Error ? error.message : error}`;
+    cameraButton.textContent = 'Tentar câmera novamente';
+    setCameraStatus(message);
+    setWalkDebug(message, message);
     setStateLabel();
   } finally {
     if (token === cameraStartToken) {
@@ -290,12 +391,15 @@ function stopCamera(): void {
   landmarker?.close();
   landmarker = undefined;
   pipeline.reset();
+  kneeWalk.reset();
   arms.reset();
   headWarning.reset();
   telemetry = NO_PLAYER;
   cameraButton.disabled = false;
   cameraButton.textContent = 'Ligar câmera';
   setCameraStatus('Câmera desligada');
+  setWalkDebug('CÂMERA DESLIGADA');
+  drawCameraOverlay([]);
   setStateLabel();
 }
 
@@ -359,6 +463,7 @@ window.addEventListener('blur', () => {
   manualRun = false;
   setStateLabel();
 });
+
 function startLoop(): void {
   if (frameId || !stage || pagePaused || pageDisposed) return;
   previousFrame = performance.now();
@@ -369,10 +474,11 @@ bindPageLifecycle(window, {
   pause() {
     pagePaused = true;
     manualRun = false;
+    coastSpeedMps = 0;
     if (cameraOn || cameraPending || stream || feed || landmarker) stopCamera();
     const wasInRoom = net !== undefined;
     leaveRoom();
-    if (wasInRoom) netStatus.textContent = 'Fora da sala';
+    if (wasInRoom && netStatus) netStatus.textContent = 'Fora da sala';
     if (frameId) {
       cancelAnimationFrame(frameId);
       frameId = 0;
@@ -395,7 +501,7 @@ bindPageLifecycle(window, {
 const decimal = (value: number, digits = 0) =>
   value.toLocaleString('pt-BR', { maximumFractionDigits: digits, minimumFractionDigits: digits });
 const duration = (seconds: number) => `${Math.floor(seconds / 60)} min ${String(Math.floor(seconds % 60)).padStart(2, '0')} s`;
-const weightKg = () => Math.min(250, Math.max(30, Number(weightInput.value) || DEFAULT_WEIGHT_KG));
+const weightKg = () => Math.min(250, Math.max(30, Number(weightInput?.value) || DEFAULT_WEIGHT_KG));
 
 function rows(list: HTMLElement, entries: Array<[string, string]>): void {
   list.replaceChildren(
@@ -412,6 +518,7 @@ function rows(list: HTMLElement, entries: Array<[string, string]>): void {
 function endSession(): void {
   if (ended || !lastHud) return;
   ended = true;
+  if (!summaryPanel || !summaryMeasured || !summaryEstimated || !summaryNote) return;
   const weight = weightKg();
   const result = session.summary(weight);
   rows(summaryMeasured, [
@@ -432,13 +539,14 @@ function endSession(): void {
   summaryPanel.hidden = false;
 }
 
-endButton.addEventListener('click', endSession);
-element<HTMLButtonElement>('restart-button').addEventListener('click', () => {
+endButton?.addEventListener('click', endSession);
+optionalElement<HTMLButtonElement>('restart-button')?.addEventListener('click', () => {
   ended = false;
   finishedAt = undefined;
   lastHud = undefined;
+  coastSpeedMps = 0;
   session = new SessionStats();
-  summaryPanel.hidden = true;
+  if (summaryPanel) summaryPanel.hidden = true;
   stage?.restart();
 });
 
@@ -450,14 +558,16 @@ function leaveRoom(): void {
   net = undefined;
   voice = undefined;
   voiceBridge = undefined;
-  joinButton.textContent = 'Entrar na sala';
-  micButton.disabled = true;
-  micButton.textContent = 'Ligar microfone';
+  if (joinButton) joinButton.textContent = 'Entrar na sala';
+  if (micButton) {
+    micButton.disabled = true;
+    micButton.textContent = 'Ligar microfone';
+  }
 }
 
 function showPeers(): void {
-  if (!net) return;
-  const count = net?.peerCount ?? 0;
+  if (!net || !netStatus) return;
+  const count = net.peerCount;
   netStatus.textContent = `Na sala · ${count} ${count === 1 ? 'outro corredor' : 'outros corredores'}`;
 }
 
@@ -477,14 +587,14 @@ function voicePose(id: number): PlayerPose3D | undefined {
 }
 
 function joinRoom(): void {
-  netStatus.textContent = 'Conectando…';
-  micButton.disabled = true;
+  if (netStatus) netStatus.textContent = 'Conectando…';
+  if (micButton) micButton.disabled = true;
   let welcomed = false;
   const client: NetClient = new NetClient({
     welcome: () => {
       if (net !== client) return;
       welcomed = true;
-      micButton.disabled = false;
+      if (micButton) micButton.disabled = false;
       showPeers();
       client.sendState(stage!.localState(packAppearance(readAppearance())));
     },
@@ -516,7 +626,7 @@ function joinRoom(): void {
     closed: () => {
       if (net !== client) return;
       leaveRoom();
-      netStatus.textContent = 'Conexão encerrada (sala cheia ou servidor parado).';
+      if (netStatus) netStatus.textContent = 'Conexão encerrada (sala cheia ou servidor parado).';
     },
   });
   net = client;
@@ -524,16 +634,16 @@ function joinRoom(): void {
   // Resumed inside the click, which is what lets the browser start audio. Only listens until the microphone is on.
   voice = new ProximityVoice(voiceBridge, { microphone: false });
   void voice.resume().catch((error) => console.warn('Voz:', error));
-  joinButton.textContent = 'Sair da sala';
+  if (joinButton) joinButton.textContent = 'Sair da sala';
 }
 
-joinButton.addEventListener('click', () => {
+joinButton?.addEventListener('click', () => {
   if (!net) return joinRoom();
   leaveRoom();
-  netStatus.textContent = 'Fora da sala';
+  if (netStatus) netStatus.textContent = 'Fora da sala';
 });
-micButton.addEventListener('click', async () => {
-  if (!voice) return;
+micButton?.addEventListener('click', async () => {
+  if (!voice || !micButton) return;
   const chat = voice;
   const on = chat.microphone === 'off';
   micButton.disabled = true;
@@ -545,7 +655,7 @@ micButton.addEventListener('click', async () => {
     if (voice === chat) {
       micButton.disabled = false;
       micButton.textContent = chat.microphone === 'off' ? 'Ligar microfone' : 'Desligar microfone';
-      if (on && chat.microphone === 'off') netStatus.textContent = 'Microfone indisponível.';
+      if (on && chat.microphone === 'off' && netStatus) netStatus.textContent = 'Microfone indisponível.';
       else showPeers();
     }
   }
@@ -560,6 +670,27 @@ function animate(now: number): void {
   const dt = Math.min(Math.max((now - previousFrame) / 1000, 0), 0.08);
   previousFrame = now;
   dropStaleReading(performance.now());
+  const targetSpeedMps =
+    telemetry.trackingState === 'lost' || telemetry.trackingState === 'calibrating'
+      ? 0
+      : Math.max(0, telemetry.speedMps);
+  if (targetSpeedMps >= coastSpeedMps) {
+    coastSpeedMps = targetSpeedMps;
+  } else {
+    coastSpeedMps += (targetSpeedMps - coastSpeedMps) * (1 - Math.exp(-dt / GAME_DECEL_TAU_S));
+    if (coastSpeedMps < 0.05 && targetSpeedMps === 0) coastSpeedMps = 0;
+  }
+
+  const effectiveTelemetry: RunnerTelemetry =
+    coastSpeedMps > targetSpeedMps
+      ? {
+          ...telemetry,
+          speedMps: coastSpeedMps,
+          trackingState: telemetry.trackingState === 'lost' ? 'degraded' : telemetry.trackingState,
+          coasting: true,
+        }
+      : telemetry;
+
   const frame = manualRun
     ? {
         gait: 'run' as const,
@@ -569,7 +700,7 @@ function animate(now: number): void {
         trackingState: 'tracked' as const,
         coasting: false,
       }
-    : telemetry;
+    : effectiveTelemetry;
   const finished = lastHud?.finished ?? false;
   const hud = stage.update(dt, preview && !manualRun ? { ...frame, speedMps: 0 } : frame, {
     dance: finished || ended || armsUp,
@@ -617,19 +748,21 @@ async function validateRuntime(trail: TrailScene): Promise<void> {
   }
   const report = formatReport(validateTrail(trail.map, { drawCalls, fps, renderer: trail.stats().renderer }));
   console.log(report);
-  reportOutput.textContent = report;
-  reportOutput.hidden = false;
+  if (reportOutput) {
+    reportOutput.textContent = report;
+    reportOutput.hidden = false;
+  }
   jump(parseStartDistance());
 }
 
 async function startGame(): Promise<void> {
   buildChoices();
   cameraButton.disabled = true;
-  appearanceForm.disabled = true;
-  assetStatus.textContent = 'Carregando personagens e cenário…';
+  if (appearanceForm) appearanceForm.disabled = true;
+  if (assetStatus) assetStatus.textContent = 'Carregando personagens e cenário…';
   try {
     const nextStage = new TrailScene(canvas, (loaded, total) => {
-      assetStatus.textContent = `Carregando assets ${loaded}/${total}…`;
+      if (assetStatus) assetStatus.textContent = `Carregando assets ${loaded}/${total}…`;
     });
     stage = nextStage;
     await nextStage.load(readAppearance());
@@ -637,20 +770,22 @@ async function startGame(): Promise<void> {
       nextStage.dispose();
       return;
     }
-    appearanceForm.disabled = false;
+    if (appearanceForm) appearanceForm.disabled = false;
     cameraButton.disabled = false;
-    assetStatus.textContent = `${CHARACTERS.length} personagens Kenney Mini`;
+    if (assetStatus) assetStatus.textContent = `${CHARACTERS.length} personagens Kenney Mini`;
     setCameraStatus('Ligue a câmera para jogar ou segure Espaço para pré-visualizar');
-    endButton.disabled = false;
-    joinButton.disabled = false;
+    if (endButton) endButton.disabled = false;
+    if (joinButton) joinButton.disabled = false;
     if (preview) {
       jump(parseStartDistance());
       setCameraStatus('Inspeção do mapa · teclas 1–6 trocam de zona, [ e ] andam 20 m, Espaço corre');
+    } else if (!pagePaused) {
+      void startCamera();
     }
     startLoop();
     if (query.has('validate')) void validateRuntime(nextStage);
   } catch (error) {
-    assetStatus.textContent = `Falha ao carregar os assets: ${error instanceof Error ? error.message : error}`;
+    if (assetStatus) assetStatus.textContent = `Falha ao carregar os assets: ${error instanceof Error ? error.message : error}`;
     setCameraStatus('Confira os arquivos em public/assets/kenney e recarregue a página.');
     cameraButton.disabled = true;
   }

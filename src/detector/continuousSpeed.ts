@@ -1,3 +1,4 @@
+import type { CadenceMeasurementSource } from './cadenceTracker.ts';
 import { median } from './math.ts';
 import { analyzePeriodicity, type TimedValue } from './periodicity.ts';
 import type { TorsoVerticalSample } from './torsoVertical.ts';
@@ -13,6 +14,10 @@ export interface ContinuousSpeedReading {
   speedMps: number;
   smoothedSpeedMps: number;
   confidence01: number;
+  /** Effective virtual step length in metres, after the effort modulation: speed = confidence × cadence × stepLength. */
+  stepLengthM: number;
+  /** Coherent vertical-velocity/arm-swing effort, 0–1. It only modulates step length by ±20%. */
+  effort01: number;
 }
 
 const HISTORY_MS = 1500;
@@ -22,11 +27,53 @@ const MAX_PERIOD_MS = 1200;
 const PERIODICITY_GATE_START = 0.3;
 const PERIODICITY_GATE_FULL = 0.55;
 const DISPLACEMENT_GATE_START = 0.0025;
-const DISPLACEMENT_GATE_FULL = 0.006;
-const MIN_EFFECTIVE_STEP_M = 0.45;
-const VERTICAL_STEP_GAIN_M = 35;
-const ARM_STEP_GAIN_M = 8;
-const MAX_EFFECTIVE_STEP_M = 1.7;
+/**
+ * Fully open once the coherent bounce clears landmark jitter (~0.001 sw RMS) by a wide margin.
+ * The amplitude is the harmonic component at the measured cadence, so broadband jitter energy
+ * does not open it; keeping this low is what lets a fast, low-bouncing runner register at all.
+ */
+const DISPLACEMENT_GATE_FULL = 0.0045;
+/** Raw vertical RMS above which unperiodic shoulder motion (hops, jolts) vetoes corroboration. */
+const APERIODIC_VETO_RMS_SW = 0.02;
+/**
+ * Independent cadence evidence (strides, alternating knees, weight transfer) corroborates a
+ * shoulder measurement when the two cadences agree within this ratio. Shoulder bounce reads one
+ * rise per step and locomotion reads steps/min too, so a genuine agreement sits near 1; a 2x
+ * stride/step harmonic or plain disagreement stays on the displacement guard alone.
+ */
+const CORROBORATION_MAX_RATIO = 1.35;
+/**
+ * Virtual step length (m/step) as a function of step frequency alone, piecewise-linear in Hz.
+ * Overground, step length grows with speed (≈0.75 m at a 100 spm brisk walk, ≈1.3 m at 180 spm,
+ * ≈1.75 m at 240 spm), so speed = frequency × stepLength is superlinear in cadence — the
+ * quadratic cadence→speed mapping the walking-in-place literature uses. Cadence carries the
+ * speed signal because it is the quantity the player actually chooses and the one a webcam
+ * measures robustly; vertical bounce amplitude is not a function of speed (efficient runners
+ * bounce less as cadence rises) and is further compressed by the pose tracker's smoothing at
+ * small, fast oscillations. Anchoring step length to amplitude therefore inverted the ranking:
+ * a slow, high bouncer out-scored a fast, low one. Amplitude now enters only through the
+ * bounded effort factor in `virtualSpeedMps`.
+ */
+const STEP_LENGTH_ANCHORS_HZ_M: readonly (readonly [number, number])[] = [
+  [0, 0.5],
+  [1, 0.55],
+  [5 / 3, 0.78],
+  [2.5, 1.08],
+  [3, 1.32],
+  [3.5, 1.55],
+  [4, 1.75],
+  [5, 1.95],
+];
+/** Coherent vertical velocity (shoulder widths/s) at which effort reads empty/full. */
+const EFFORT_VELOCITY_EMPTY_SW_S = 0.06;
+const EFFORT_VELOCITY_FULL_SW_S = 0.35;
+/** Alternating arm-swing displacement (shoulder widths RMS) at which effort reads empty/full. */
+const EFFORT_ARM_EMPTY_SW = 0.01;
+const EFFORT_ARM_FULL_SW = 0.06;
+/** Effort may move the virtual step length by ±20% around the cadence-only value — never more. */
+const EFFORT_FACTOR_MIN = 0.8;
+const EFFORT_FACTOR_SPAN = 0.4;
+const MAX_VIRTUAL_SPEED_MPS = 10;
 const TAU_UP_S = 0.25;
 const TAU_DOWN_S = 0.5;
 const TAU_STOP_S = 0.15;
@@ -46,8 +93,15 @@ const PERIODICITY_MIN_OBSERVED_COVERAGE = 0.5;
 const PERIODICITY_MIN_PAIR_COVERAGE = 0.25;
 const FREQUENCY_MEMORY_MS = 1500;
 const MAX_JUMP_BRIDGE_MS = 700;
-/** From takeoff: the longest the pre-jump speed stands in while the history refills after a landing. */
-const MAX_JUMP_HOLD_MS = 1100;
+/**
+ * Base life of a post-jump speed hold: the airborne window plus enough grounded time for the
+ * first real strides to show. Grounded strides counted since the jump re-arm it every frame,
+ * so a landing that resumes running keeps its speed until fresh cadence returns — while a
+ * landing that turns out to be a stop or a follow-up hop lapses on schedule.
+ */
+const MAX_JUMP_HOLD_MS = 1200;
+/** Minimum grounded time after landing before a quiet shoulder channel ends a shoulder-only hold. */
+const POST_LANDING_SETTLE_MS = 95;
 /** A jump is recognized after takeoff, when the ascent may already have spoilt the measurement. */
 const JUMP_RECOGNITION_MS = 250;
 /** Above this frame interval, straight chords between samples start to bend a sprint's period. */
@@ -116,6 +170,8 @@ interface Evidence {
   intensity01: number;
   movementAmplitudeRms: number;
   speedMps: number;
+  stepLengthM: number;
+  effort01: number;
   confidence01: number;
 }
 
@@ -135,6 +191,73 @@ function clamp01(value: number): number {
 function smoothstep(edge0: number, edge1: number, value: number): number {
   const x = clamp01((value - edge0) / (edge1 - edge0));
   return x * x * (3 - 2 * x);
+}
+
+/** Cadence-only virtual step length in metres; see STEP_LENGTH_ANCHORS_HZ_M. Clamped at both ends. */
+export function baseStepLengthM(frequencyHz: number): number {
+  const f = Math.max(0, frequencyHz);
+  let [fromHz, fromM]: readonly [number, number] = STEP_LENGTH_ANCHORS_HZ_M[0]!;
+  for (const [toHz, toM] of STEP_LENGTH_ANCHORS_HZ_M) {
+    if (f <= toHz)
+      return toHz === fromHz ? toM : fromM + ((toM - fromM) * (f - fromHz)) / (toHz - fromHz);
+    [fromHz, fromM] = [toHz, toM];
+  }
+  return fromM;
+}
+
+export interface VirtualSpeedInput {
+  frequencyHz: number;
+  /** RMS velocity of the bounce component at the measured cadence, in shoulder widths/s (ω × amplitude). */
+  coherentVerticalVelocitySwPerS: number;
+  /** Alternating arm-swing displacement RMS in shoulder widths. */
+  armAmplitudeRmsSw: number;
+  /** Periodicity × displacement confidence gate, 0–1. */
+  confidence01: number;
+}
+
+/**
+ * A cadence measured by another channel (strides, alternating knees, weight transfer), in
+ * steps/min with its own quality score. It corroborates a matching shoulder measurement — or
+ * stands in for one when the shoulders show no bounce at all (a sway walk, a knee-only run).
+ * An 'assumed' source is the tracker's post-jump bridge prediction, not a measurement: it keeps
+ * a run's speed hold alive but never corroborates nor supplies a cadence itself.
+ */
+export interface CorroboratedCadence {
+  cadenceSpm: number;
+  confidence01: number;
+  source?: CadenceMeasurementSource;
+}
+
+/**
+ * The velocity identity: speed = confidence × frequency × stepLength, where stepLength is the
+ * cadence-only length scaled by a bounded effort factor. Effort is read from coherent vertical
+ * *velocity* (ω·A), not displacement: two runners with the same bounce height but different
+ * cadences are not working equally hard, and velocity is the quantity that grows with both.
+ * The ±20% bound is the monotonicity guarantee: bounce style can reorder runners at similar
+ * cadence, but can never let a slow cadence out-score a cadence twice as fast.
+ */
+export function virtualSpeedMps(input: VirtualSpeedInput): {
+  speedMps: number;
+  stepLengthM: number;
+  effort01: number;
+} {
+  const verticalEffort = smoothstep(
+    EFFORT_VELOCITY_EMPTY_SW_S,
+    EFFORT_VELOCITY_FULL_SW_S,
+    Math.max(0, input.coherentVerticalVelocitySwPerS),
+  );
+  const armEffort = smoothstep(EFFORT_ARM_EMPTY_SW, EFFORT_ARM_FULL_SW, Math.max(0, input.armAmplitudeRmsSw));
+  const effort01 = clamp01(0.7 * verticalEffort + 0.3 * armEffort);
+  const uncappedStepM = baseStepLengthM(input.frequencyHz) * (EFFORT_FACTOR_MIN + EFFORT_FACTOR_SPAN * effort01);
+  const confidence01 = clamp01(input.confidence01);
+  // The ceiling bounds the reported speed, so the largest step that honors it is
+  // MAX / (confidence × frequency). Capping the unscaled step instead would shrink the top
+  // speed with confidence: at 60% confidence the estimate could never pass 6 m/s.
+  const stepCapM =
+    confidence01 > 0 ? MAX_VIRTUAL_SPEED_MPS / (confidence01 * input.frequencyHz) : Number.POSITIVE_INFINITY;
+  const stepLengthM = input.frequencyHz > 0 ? Math.min(uncappedStepM, stepCapM) : 0;
+  const speedMps = confidence01 * input.frequencyHz * stepLengthM;
+  return { speedMps, stepLengthM, effort01 };
 }
 
 function trim(entries: TimedValue[], nowMs: number, maxAgeMs: number): void {
@@ -407,6 +530,8 @@ const ZERO_EVIDENCE: Evidence = {
   intensity01: 0,
   movementAmplitudeRms: 0,
   speedMps: 0,
+  stepLengthM: 0,
+  effort01: 0,
   confidence01: 0,
 };
 
@@ -432,7 +557,7 @@ export class ContinuousSpeedEstimator {
   private suspensionStartedAtMs?: number;
   private lastRun?: { evidence: Evidence; atMs: number };
   private lastKneeCorroboratedAtMs?: number;
-  private jumpHold?: { evidence: Evidence; untilMs: number };
+  private jumpHold?: { evidence: Evidence; untilMs: number; lastStrideAtMs: number; landedAtMs?: number };
   private kneeJumpBridge?: { afterMs: number; untilMs: number };
   private frequencyMemory?: { frequencyHz: number; periodicity01: number; notAfterMs: number };
   private smoothedSpeedMps = 0;
@@ -440,19 +565,41 @@ export class ContinuousSpeedEstimator {
   update(
     sample: TorsoVerticalSample | undefined,
     nowMs: number,
-    options: { suspend?: boolean } = {},
+    options: {
+      suspend?: boolean;
+      corroborated?: CorroboratedCadence;
+      bridgeWithdrawn?: boolean;
+      groundedSteps?: boolean;
+      groundedStrideAtMs?: number;
+    } = {},
   ): ContinuousSpeedReading {
     if (sample && !options.suspend) this.ingest(sample, nowMs);
 
     let evidence: Evidence;
     if (options.suspend) {
       this.suspensionStartedAtMs ??= nowMs;
+      // A bridge that collapses in flight ends the hold with it: the tracker saw the follow-up
+      // hop's edge (or ran out of grounded support) and withdrew the assumed pace, so the
+      // remembered speed stops pretending the run continues. Only act when a hold or suspension
+      // is already active so dropping a non-bridged walk cadence on the first jump frame does
+      // not cancel a fresh jump hold.
+      if (options.bridgeWithdrawn && (this.suspendedEvidence !== undefined || this.jumpHold !== undefined)) {
+        this.jumpHold = undefined;
+        this.kneeJumpBridge = undefined;
+        this.suspendedEvidence = ZERO_EVIDENCE;
+        this.frequencyMemory = undefined;
+      }
       if (!this.suspendedEvidence) {
         const fresh =
           this.lastRun && nowMs - this.lastRun.atMs <= JUMP_RECOGNITION_MS ? this.lastRun.evidence : undefined;
         // Only a fresh measurement starts a hold, so follow-up hops cannot extend one.
-        if (fresh) this.jumpHold = { evidence: fresh, untilMs: nowMs + MAX_JUMP_HOLD_MS };
-        else if (this.jumpHold && nowMs > this.jumpHold.untilMs) this.jumpHold = undefined;
+        if (fresh) {
+          this.jumpHold = {
+            evidence: fresh,
+            untilMs: nowMs + MAX_JUMP_HOLD_MS,
+            lastStrideAtMs: options.groundedStrideAtMs ?? Number.NEGATIVE_INFINITY,
+          };
+        } else if (this.jumpHold && nowMs > this.jumpHold.untilMs) this.jumpHold = undefined;
         const freshKnees =
           fresh !== undefined &&
           fresh.speedMps > 0 &&
@@ -485,12 +632,46 @@ export class ContinuousSpeedEstimator {
     } else {
       this.suspendedEvidence = undefined;
       this.suspensionStartedAtMs = undefined;
-      const measured = this.measure(nowMs);
+      // A cadence the tracker republishes while it has counted no grounded strides since the
+      // jump is the bridge's stale pace, not a fresh measurement — but only while a hold is
+      // alive to care; without one it is just an ordinary cadence.
+      const staleBridgeCadence = this.jumpHold !== undefined && options.groundedSteps !== true;
+      const measured = this.measure(nowMs, options.corroborated, !staleBridgeCadence);
       if (measured.covered && measured.frequencyMeasured && !measured.kneeBridged) {
         this.lastRun = { evidence: measured, atMs: nowMs };
         if (measured.kneeCorroborated) this.lastKneeCorroboratedAtMs = nowMs;
       }
-      if (this.jumpHold && (measured.covered || nowMs > this.jumpHold.untilMs)) this.jumpHold = undefined;
+      // While the tracker bridges a landed run it publishes its assumed pace, not a measurement —
+      // that presence only keeps the pre-landing speed standing. The hold ends when fresh cadence
+      // returns: a real measurement from this channel, or a measured (never 'assumed') cadence
+      // backed by grounded strides counted since the jump — the remembered frequency alone is
+      // just the hold's own echo, and the tracker's republished pre-jump intervals are just as
+      // stale. Those same strides re-arm the bounded timeout while the knee window refills; a
+      // landing that turns out to be a stop, or a follow-up hop, simply lets it lapse.
+      const freshCadenceOffered =
+        measured.covered &&
+        ((measured.frequencyMeasured && !measured.kneeBridged && measured.confidence01 > 0) ||
+          (options.groundedSteps === true &&
+            options.corroborated !== undefined &&
+            options.corroborated.source !== 'assumed' &&
+            options.corroborated.cadenceSpm > 0 &&
+            options.corroborated.confidence01 > 0));
+      if (this.jumpHold) {
+        this.jumpHold.landedAtMs ??= nowMs;
+        const postLandingQuiet =
+          !options.corroborated &&
+          nowMs - this.jumpHold.landedAtMs >= POST_LANDING_SETTLE_MS &&
+          rms(this.verticalHistory, nowMs, POST_LANDING_SETTLE_MS, true) < DISPLACEMENT_GATE_START;
+        if (freshCadenceOffered || options.bridgeWithdrawn || postLandingQuiet || nowMs > this.jumpHold.untilMs)
+          this.jumpHold = undefined;
+        else if (
+          options.groundedStrideAtMs !== undefined &&
+          options.groundedStrideAtMs > this.jumpHold.lastStrideAtMs
+        ) {
+          this.jumpHold.lastStrideAtMs = options.groundedStrideAtMs;
+          this.jumpHold.untilMs = nowMs + MAX_JUMP_HOLD_MS;
+        }
+      }
       if (this.kneeJumpBridge && nowMs > this.kneeJumpBridge.untilMs) this.kneeJumpBridge = undefined;
       evidence = this.jumpHold?.evidence ?? measured;
     }
@@ -520,6 +701,8 @@ export class ContinuousSpeedEstimator {
       speedMps: evidence.speedMps,
       smoothedSpeedMps: this.smoothedSpeedMps,
       confidence01: evidence.confidence01,
+      stepLengthM: evidence.stepLengthM,
+      effort01: evidence.effort01,
     };
   }
 
@@ -580,7 +763,7 @@ export class ContinuousSpeedEstimator {
     this.lastSampleAt = nowMs;
   }
 
-  private measure(nowMs: number): Measurement {
+  private measure(nowMs: number, corroborated?: CorroboratedCadence, cadenceBackedBySteps = true): Measurement {
     trim(this.verticalHistory, nowMs, HISTORY_MS);
     trim(this.tiltHistory, nowMs, HISTORY_MS);
     trim(this.headHistory, nowMs, HISTORY_MS);
@@ -601,18 +784,55 @@ export class ContinuousSpeedEstimator {
       maxLagMs: MAX_PERIOD_MS,
       minTrough: -0.2,
       minR1: 0.2,
+      // Relaxed from 0.58/0.55 for noisy webcam runs, kept high enough that 10 fps aperiodic wobble stays < 2 m/s.
+      minR2: 0.48,
+      minHalf: 0.48,
       checkStationarity: true,
     });
     const sprint = sparseSprint(this.verticalHistory);
     const measuredFrequencyHz =
       sprint?.frequencyHz ?? (periodicity.periodic && periodicity.periodMs > 0 ? 1000 / periodicity.periodMs : 0);
     const memory = memoryForGap;
-    const frequencyHz = measuredFrequencyHz || memory?.frequencyHz || 0;
-    const periodicity01 = measuredFrequencyHz
-      ? clamp01(sprint?.r2 ?? periodicity.regularity)
-      : memory
-        ? clamp01(memory.periodicity01)
+    const shoulderFrequencyHz = measuredFrequencyHz || memory?.frequencyHz || 0;
+    // Gaits the shoulders cannot see (a flat-torso sway walk, a knee-only run) arrive through the
+    // corroborated cadence. An 'assumed' source is a bridge prediction, never a measurement — and
+    // neither is a cadence republished while the tracker has counted no grounded steps since the
+    // jump: its stride intervals are the same pre-jump pace the bridge is already assuming.
+    const corroboratedHz =
+      corroborated &&
+      corroborated.cadenceSpm > 0 &&
+      corroborated.confidence01 > 0 &&
+      corroborated.source !== 'assumed' &&
+      cadenceBackedBySteps
+        ? corroborated.cadenceSpm / 60
         : 0;
+    const cadenceAgrees =
+      corroboratedHz > 0 &&
+      shoulderFrequencyHz > 0 &&
+      Math.max(shoulderFrequencyHz, corroboratedHz) / Math.min(shoulderFrequencyHz, corroboratedHz) <=
+        CORROBORATION_MAX_RATIO;
+    const fitFrequencyHz = shoulderFrequencyHz || corroboratedHz;
+
+    // Independent stride/sway/knee evidence admits the motion the displacement gate cannot see —
+    // a light-bouncing runner keeps full confidence, and a flat-shouldered gait still reads as
+    // movement — while uncorroborated motion still faces the shoulder-amplitude guard. Shoulder
+    // evidence only vetoes that corroboration when it is strong enough to be its own verdict:
+    // a disagreeing frequency needs real raw energy (faint fits read one cycle per step-pair and
+    // veto nothing), and a missing frequency needs a quiet channel — loud motion it could not
+    // lock to (repeated hops, jolts) means "rejected", not "absent".
+    const energyWindowMs =
+      fitFrequencyHz > 0
+        ? Math.max(MIN_HARMONIC_WINDOW_MS, Math.min(MAX_HARMONIC_WINDOW_MS, 1000 / fitFrequencyHz))
+        : MIN_HARMONIC_WINDOW_MS;
+    const verticalEnergyRms = rms(this.verticalHistory, nowMs, Math.min(energyWindowMs, 1000), true);
+    const shoulderQuiet = verticalEnergyRms < DISPLACEMENT_GATE_FULL;
+    const shoulderAperiodicVeto = verticalEnergyRms >= APERIODIC_VETO_RMS_SW;
+    const hasCorroboratedCadence =
+      corroboratedHz > 0 && (shoulderFrequencyHz > 0 ? cadenceAgrees || shoulderQuiet : !shoulderAperiodicVeto);
+    // When corroboration wins over a faint disagreeing fit, the corroborated cadence — not the
+    // subharmonic artifact — is the step rate.
+    const shoulderAdopted = shoulderFrequencyHz > 0 && (!hasCorroboratedCadence || cadenceAgrees);
+    const frequencyHz = shoulderAdopted ? shoulderFrequencyHz : hasCorroboratedCadence ? corroboratedHz : 0;
 
     const verticalVelocityRms = rms(this.verticalVelocityHistory, nowMs, VELOCITY_WINDOW_MS, false);
     const harmonicWindowMs =
@@ -628,36 +848,59 @@ export class ContinuousSpeedEstimator {
     const originMs = nowMs - reachMs / 2;
     const shoulderFit = harmonicWindowFit(this.verticalHistory, nowMs, harmonicWindowMs, frequencyHz, reachMs, originMs);
     const verticalAmplitudeRms = shoulderFit?.rms ?? 0;
-    const corroboration = shoulderFit
-      ? this.corroborateBounce(shoulderFit, nowMs, harmonicWindowMs, frequencyHz, reachMs, originMs)
-      : NO_KNEE_CORROBORATION;
+    const torso =
+      shoulderAdopted && shoulderFit
+        ? this.corroborateBounce(shoulderFit, nowMs, harmonicWindowMs, frequencyHz, reachMs, originMs)
+        : NO_KNEE_CORROBORATION;
     const armAmplitudeRms = rms(this.armHistory, nowMs, Math.max(harmonicWindowMs, 600), true);
+    const corroboratedConfidence = hasCorroboratedCadence ? (corroborated?.confidence01 ?? 0) : 0;
+    const periodicity01 = shoulderAdopted
+      ? measuredFrequencyHz
+        ? clamp01(sprint?.r2 ?? periodicity.regularity)
+        : clamp01(memory?.periodicity01 ?? 0)
+      : corroboratedConfidence;
+    const displacementGate = shoulderAdopted
+      ? smoothstep(DISPLACEMENT_GATE_START, DISPLACEMENT_GATE_FULL, verticalAmplitudeRms) * torso.factor
+      : 0;
+    const effectiveCorroboration =
+      shoulderAdopted && shoulderFit && !shoulderQuiet ? corroboratedConfidence * torso.factor : corroboratedConfidence;
     const gate =
       smoothstep(PERIODICITY_GATE_START, PERIODICITY_GATE_FULL, periodicity01) *
-      smoothstep(DISPLACEMENT_GATE_START, DISPLACEMENT_GATE_FULL, verticalAmplitudeRms) *
-      corroboration.factor;
-    const effectiveStepM = Math.min(
-      MAX_EFFECTIVE_STEP_M,
-      MIN_EFFECTIVE_STEP_M + VERTICAL_STEP_GAIN_M * verticalAmplitudeRms + ARM_STEP_GAIN_M * armAmplitudeRms,
-    );
-    const speedMps = gate * frequencyHz * effectiveStepM;
-    const coherentVerticalVelocityRms = frequencyHz > 0 ? 2 * Math.PI * frequencyHz * verticalAmplitudeRms : 0;
+      Math.max(displacementGate, effectiveCorroboration);
+    const coherentVerticalVelocityRms =
+      shoulderAdopted && frequencyHz > 0 ? 2 * Math.PI * frequencyHz * verticalAmplitudeRms : 0;
+    const { speedMps, stepLengthM, effort01 } = virtualSpeedMps({
+      frequencyHz,
+      coherentVerticalVelocitySwPerS: coherentVerticalVelocityRms,
+      armAmplitudeRmsSw: armAmplitudeRms,
+      confidence01: gate,
+    });
     const accelerationRms = frequencyHz > 0 ? 2 * Math.PI * frequencyHz * coherentVerticalVelocityRms : 0;
 
+    // A corroboration-supplied cadence is still a real measurement: it seeds jump holds so a
+    // knee-only run keeps its speed through the flight, exactly like a shoulder-measured one —
+    // even when the remembered frequency is echoing the same cadence back.
+    const fromCorroboration = hasCorroboratedCadence && !shoulderAdopted;
+    const kneeBridged = torso.kneeBridged && displacementGate > effectiveCorroboration;
     return {
       frequencyHz,
-      frequencyMeasured: measuredFrequencyHz > 0,
+      frequencyMeasured: measuredFrequencyHz > 0 || hasCorroboratedCadence,
       periodicity01,
       verticalVelocityRms,
       coherentVerticalVelocityRms,
       accelerationRms,
       intensity01: clamp01(accelerationRms / INTENSITY_FULL_ACCELERATION),
-      movementAmplitudeRms: verticalAmplitudeRms * corroboration.factor,
+      movementAmplitudeRms: shoulderAdopted
+        ? verticalAmplitudeRms *
+          (shoulderFit && !shoulderQuiet ? torso.factor : Math.max(torso.factor, corroboratedConfidence))
+        : 0,
       speedMps,
+      stepLengthM,
+      effort01,
       confidence01: gate,
-      covered: shoulderFit !== undefined,
-      kneeCorroborated: corroboration.kneeCorroborated,
-      kneeBridged: corroboration.kneeBridged,
+      covered: shoulderFit !== undefined || fromCorroboration,
+      kneeCorroborated: torso.kneeCorroborated,
+      kneeBridged,
     };
   }
 
