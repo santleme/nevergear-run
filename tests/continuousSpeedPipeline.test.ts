@@ -215,6 +215,44 @@ describe('continuous speed in the run pipeline', () => {
     },
   );
 
+  it('keeps measuring a sparse sinusoidal sprint with 10 to 14 samples per window', () => {
+    // 362 ms per 3-frame cycle leaves 12–13 samples in the 1500 ms history: below the 15-sample
+    // two-harmonic minimum, while the 66 ms median still resolves 2 * 3.2 Hz.
+    const steps = [66, 66, 230];
+    for (const initPhase of [0, Math.PI / 2]) {
+      const pipeline = new RunPipeline();
+      let t = 0;
+      let frame = 0;
+      while (t <= 30000) {
+        const bounce = 0.012 * Math.sin(2 * Math.PI * 3.2 * (t / 1000) + initPhase);
+        const { continuous } = pipeline.update(poseWithHipBounce(t, bounce));
+        if (t >= 3000) {
+          expect(Math.abs(continuous.cadenceSpm - 192)).toBeLessThan(2);
+          expect(continuous.smoothedSpeedMps).toBeGreaterThan(4.8);
+        }
+        t += steps[frame % steps.length]!;
+        frame += 1;
+      }
+    }
+  });
+
+  it.each([
+    [0, 0],
+    [Math.PI / 4, Math.PI],
+  ])('keeps a 240 spm sprint steady at 10 fps when the 2nd harmonic is unresolvable (%f, %f)', (initPhase, relPhase) => {
+    const pipeline = new RunPipeline();
+    for (let t = 0; t <= 30000; t += 100) {
+      const angle = 2 * Math.PI * 4 * (t / 1000) + initPhase;
+      // Single-sine raw R2 sits just above 0.90; penalizing it before admission drops the fit.
+      const bounce = 0.012 * (Math.sin(angle) + 0.3 * Math.sin(2 * angle + relPhase));
+      const { continuous } = pipeline.update(poseWithHipBounce(t, bounce));
+      if (t >= 4000) {
+        expect(Math.abs(continuous.cadenceSpm - 240)).toBeLessThan(2);
+        expect(continuous.smoothedSpeedMps).toBeGreaterThan(3);
+      }
+    }
+  });
+
   it('does not read aperiodic wobble at 10 fps as sprinting', () => {
     for (let seed = 1; seed <= 20; seed += 1) {
       const pipeline = new RunPipeline();

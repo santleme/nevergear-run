@@ -639,8 +639,9 @@ function sparseSprint(entries: readonly TimedValue[]): { frequencyHz: number; r2
     const endHz = Math.min(maxHz, highHz);
     for (let hz = startHz; hz <= endHz + 1e-9; hz += SPRINT_SEARCH_STEP_HZ) {
       const singleR2 = harmonicFit(entries, 0, hz)?.r2 ?? 0;
-      const singleAdjustedR2 = 1 - (1 - singleR2) * singleDofScale;
-      let score = singleAdjustedR2 >= MIN_SPRINT_FIT_R2 ? singleAdjustedR2 : 0;
+      // Admit the sinusoid on raw R2; adjusted R2 only ranks accepted models, so the dof penalty
+      // cannot reject a borderline 0.90 fit when no 2nd harmonic is resolvable.
+      let score = singleR2 >= MIN_SPRINT_FIT_R2 ? 1 - (1 - singleR2) * singleDofScale : 0;
       if (2 * hz <= aliasMaxHz) {
         const two = twoHarmonicProbe(hz);
         // Pay for cross-half validation only when the richer model can actually win here.
@@ -654,20 +655,21 @@ function sparseSprint(entries: readonly TimedValue[]): { frequencyHz: number; r2
           score = two.adjustedR2;
         }
       }
-      if (score >= MIN_SPRINT_FIT_R2 && score > (best?.r2 ?? 0)) best = { frequencyHz: hz, r2: score };
+      // Both admission gates already ran: score > 0 only for an accepted model (n >= 10 keeps even
+      // a 0.90 single-sine adjusted score above 0.87), so do not re-apply the raw bar to the score.
+      if (score > (best?.r2 ?? 0)) best = { frequencyHz: hz, r2: score };
     }
   };
 
   // Coarse scan finds candidate main lobes (width ~1/spanMs > 0.65 Hz) before fine refinement.
   // On irregular timestamps harmonics are non-orthogonal, so screen with the richest resolvable
-  // model: the two-harmonic basis nests the single sinusoid and never projects below it.
+  // model: the two-harmonic basis nests the single sinusoid and never projects below it. When two
+  // harmonics cannot be fitted yet (< 15 samples) or are rank-deficient, screen with the sinusoid.
   let refinedUntil = MIN_SPRINT_HZ - SPRINT_SEARCH_STEP_HZ;
   for (let hz = MIN_SPRINT_HZ; hz <= maxHz + 1e-9; hz += SPRINT_COARSE_STEP_HZ) {
     const probe = Math.min(hz, maxHz);
-    const r2 =
-      2 * probe <= aliasMaxHz
-        ? (twoHarmonicProbe(probe)?.r2 ?? 0)
-        : (harmonicFit(entries, 0, probe)?.r2 ?? 0);
+    const two = 2 * probe <= aliasMaxHz ? twoHarmonicProbe(probe) : undefined;
+    const r2 = two?.r2 ?? harmonicFit(entries, 0, probe)?.r2 ?? 0;
     if (r2 >= SPRINT_COARSE_MIN_R2) {
       const low = Math.max(refinedUntil + SPRINT_SEARCH_STEP_HZ, probe - SPRINT_COARSE_STEP_HZ);
       const high = Math.min(maxHz, probe + SPRINT_COARSE_STEP_HZ);
